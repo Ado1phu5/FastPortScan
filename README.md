@@ -18,18 +18,103 @@
 - **队列与资源隔离**：后台常驻调度线程 + `RUSTSCAN_MAX_CONCURRENT` 控制并发端口扫描数；进入脚本阶段提前释放端口槽位，让下一任务的端口扫描与前一任务的脚本收尾重叠。
 - **网络栈调优**：Compose 默认注入 conntrack 超时与临时端口范围内核参数（`syn_sent=15s`、`time_wait=20s`、扩大本地端口池、`tcp_tw_reuse=1`），缓解丢包型目标把 conntrack 表灌满导致的内核丢 SYN 误漏报。
 
-## 速度预设
+## 界面与扫描效果
 
-界面内置四档预设（仍可手动微调批量并发与超时）：
+### 效果展示
 
-| 预设 | Batch Size | Timeout (ms) | 适用场景 |
+> 以下截图使用内置演示数据生成（IP 均为示例内网地址），不来自任何真实外部目标。
+
+**三栏工作台与结果页**：左栏 5 个代表端口 chip + 橙色 `+N` 角标、星标收藏与状态筛选；右栏 KPI 指标卡与带常见服务名标注的主机端口卡；中栏内置四档速度预设。
+
+![FPS 三栏工作台与扫描结果页](pictures/fps-results.png)
+
+**原地复扫与基线 Diff**：原地复扫保留任务名称与星标，自动与上一轮结果对比，直观标出新增开放端口、消失端口与未变化端口数，并支持一键导出对比报告。
+
+![FPS 基线 Diff 对比效果](pictures/fps-diff.png)
+
+### 速度预设
+
+界面内置四档预设（重试次数 `tries` 均为 1、自适应关闭，点击预设后仍可手动微调）：
+
+| 界面按钮 | 标识 | Batch Size | Timeout (ms) | 65535 全端口理论下限* | 适用场景 |
+| --- | --- | --- | --- | --- | --- |
+| 标准稳妥 | `standard` | 4500 | 1500 | ~21.9 s | 日常默认，兼顾速度与准确性 |
+| 公网提速（推荐） | `fast` | 10000 | 1000 | ~6.6 s | 公网主机全端口快速摸底 |
+| 内网高速 | `lan` | 16000 | 500 | ~2.0 s | 低延迟内网/机房环境 |
+| 高延迟宽松 | `relaxed` | 6000 | 2000 | ~21.9 s | 跨地区高延迟或链路抖动较大的目标 |
+
+> \* 理论下限公式：`总端口数 / (batch / timeout)`，对应「所有端口都被防火墙静默丢弃 SYN（不回 RST）」的最坏情况；若目标端口能及时回 RST（如内网闭合端口或本机回环），实际耗时会远低于理论下限。
+
+### 实测扫描数据
+
+**1. Docker 容器本机回环 65535 全端口实测（Connect 扫描，目标 `127.0.0.1`）**
+
+| 预设参数 | 实测扫描耗时 | 等效吞吐 | 说明 |
 | --- | --- | --- | --- |
-| 标准稳妥 (`standard`) | 4500 | 1500 | 日常默认，兼顾速度与准确性 |
-| 公网提速 (`fast`) | 10000 | 1000 | 公网主机全端口快速摸底 |
-| 内网极速 (`lan`) | 16000 | 500 | 低延迟内网/机房环境 |
-| 温和保守 (`relaxed`) | 6000 | 2000 | 网络抖动大或老旧目标 |
+| 标准稳妥 `batch=4500, timeout=1500` | ~1.45 s | ~45,000 ports/s | 回环闭合端口立即回 RST，不等待超时 |
+| 公网提速 `batch=10000, timeout=1000` | ~1.20 s | ~54,000 ports/s | 仅耗时 ~1.2s 完成 65535 端口遍历 |
+| 内网高速 `batch=16000, timeout=500` | ~1.28 s | ~51,000 ports/s | 批量继续增大收益趋于收敛（系统调用上限） |
 
-> 65535 全端口理论最小耗时约为 `65535 / (batch / timeout)`。盲目拉满并发在丢包率高或 conntrack 容量不足时反而容易漏报，建议搭配默认 sysctls 使用。
+**2. 公网丢包型目标对比（全端口 65535、防火墙丢 SYN 不回 RST 的云主机）**
+
+| 配置 | 全端口耗时 | 端口准确性 |
+| --- | --- | --- |
+| 默认标准参数（`batch=4500, timeout=1500`） | 约 22 s | 准确 |
+| 公网提速（`batch=10000, timeout=1000`）+ conntrack 调优 | **约 7.4 s（提速约 3 倍）** | **零漏报**（22/80/443 等关键端口全部命中） |
+| 公网提速但未调优 conntrack（对照组） | 更快但不稳定 | 高并发连扫灌满 conntrack 表后本机内核丢 SYN，**曾漏报 22/80/443** |
+
+**3. 为什么必须搭配 Compose 里的 conntrack 调优？**
+
+Linux 默认 `nf_conntrack_tcp_timeout_syn_sent=120s`：高并发扫丢包型目标时，未完成的 SYN 会话会在全局 conntrack 表中滞留 2 分钟，迅速把表项（常见上限 262,144）占满，导致**本机内核主动丢弃自己发出的 SYN 包**（表现为漏报、结果忽多忽少）。本仓库 `docker-compose.yml` 默认注入：
+
+- `nf_conntrack_tcp_timeout_syn_sent = 15s`：未完成 SYN 会话滞留时间缩短 8 倍；
+- `nf_conntrack_tcp_timeout_time_wait = 20s` + `tcp_tw_reuse = 1`：加速 TIME_WAIT 回收复用；
+- `ip_local_port_range = 1024 65535`：扩大出站源端口池，避免全端口连扫源端口耗尽。
+
+### 其他工程指标
+
+- **取消响应**：端口扫描循环与在途 socket 等待同步监听取消标志（`run_until_cancelled` 25ms 粒度轮询），取消后不再写入新端口；正在运行的 Nmap 脚本子进程在取消后约 **50ms** 内被终止。
+- **脚本流水线提速**：Nmap 脚本在端口扫描进行的同时按 `scripts_parallel` 并行执行，端口阶段结束即释放端口槽位。并行脚本池单元测试实测 3 个各耗时 0.3s 的任务总耗时约 **0.3s**（串行为 0.9s）。
+- **镜像体积**：运行镜像仅含静态二进制、`nmap` 与 `ca-certificates`，压缩镜像约 **121 MB**。
+
+## 通过 AI 安装（复制即用提示词）
+
+如果你使用 WorkBuddy、Claude Code、Cursor、Codex 等具备终端权限的 AI 编程助手，把下面整段提示词复制发送给它即可自动完成克隆、构建、启动与健康检查：
+
+````markdown
+请帮我在本机通过 Docker 部署 FastPortScan (FPS)（GitHub 仓库：https://github.com/Ado1phu5/FastPortScan ，基于 RustScan 的端口扫描 Web 工作台，GPL-3.0 开源）。请按以下步骤执行并逐项验证：
+
+1. 克隆代码
+   - 将仓库克隆到当前工作目录下的 `FastPortScan` 文件夹（若已存在同名目录，先确认再进入或换目录，不要覆盖用户已有项目）：
+     `git clone https://github.com/Ado1phu5/FastPortScan.git`
+   - 后续所有命令都在 `FastPortScan` 目录内执行。
+   - 若环境配置了 GitHub 代理（如本地代理端口），可正常沿用；不要改动全局 git 代理配置。
+
+2. 构建并启动（优先标准 Compose，失败自动降级）
+   - 先确认 Docker 守护进程可用：`docker info`。
+   - 首选执行：`docker compose up -d --build`（首次需下载 Rust 编译依赖并编译 release 二进制，耗时约 3~10 分钟，请给足超时时间，不要误判卡死）。
+   - 若环境 BuildKit/Buildx 报错（例如 `docker.io/docker/dockerfile:1: not found`、读取本地镜像层 `not found`、命名管道错误，或 Kiri 构建器问题），不要反复重试 Buildx，直接降级执行免 BuildKit 脚本：
+     `python build-image.py && docker compose up -d`
+     （Windows 无 `python` 命令时改用 `py -3 build-image.py`；该脚本产出的默认镜像名是 `fastportscan:local`，Compose 会直接用。）
+   - 端口与内核参数异常处理：
+     a) 若 `6026` 被占用导致启动失败：先告知我端口号被占，再将 `docker-compose.yml` 端口映射左侧宿主端口改为 `127.0.0.1:16026:6026`（保持绑定 `127.0.0.1`），然后重新 `docker compose up -d`。
+     b) 若因宿主机缺少 `nf_conntrack` 内核模块或权限不足导致 `sysctls` 写入失败：注释掉 `docker-compose.yml` 中的 `sysctls:` 整段后重试，并提醒我「高并发扫丢包公网目标时建议适当调低批量并发」。
+     c) 如果你是在 Windows Git Bash 终端手动敲 `docker run` 辅助排障且涉及 Linux 路径参数，记得前置 `MSYS_NO_PATHCONV=1` 防止路径被改写（正常使用 Compose 和 `build-image.py` 不会遇到此问题）。
+
+3. 健康检查与验收（必须执行并把结果告诉我）
+   - 执行 `docker compose ps`，确认容器处于 running / healthy。
+   - 检查页面品牌：请求 `http://127.0.0.1:6026/`（若改过端口则换成新端口），确认返回 HTML 且 `<title>` 包含 `FPS · FastPortScan`。
+   - 检查 API：请求 `http://127.0.0.1:6026/api/runs/stats`，确认返回包含 `"total"` 字段的 JSON。
+   - 注意：Windows PowerShell 下 `curl` 是 `Invoke-WebRequest` 的别名，需使用 `curl.exe -s` 或 `Invoke-RestMethod`（bash/sh 下直接用 `curl -s`）。
+   - 做一次安全回环冒烟测试：调用 `POST http://127.0.0.1:6026/api/scans`，JSON body 为 `{"title":"部署自检","targets":"127.0.0.1","ports":"22,80,443,6026","batch_size":100,"timeout_ms":1000,"scripts":"none"}`；每 0.5s 查询 `GET /api/runs/{返回的id}` 直到 `status` 为 `finished`；确认完成后用 `DELETE /api/runs/{id}` 删除这条自检记录，保持我的记录列表干净。不要扫描任何公网 IP。
+
+4. 安全与数据红线（严格遵守）
+   - 端口只绑定 `127.0.0.1`（本服务无内置登录认证）。未经我明确同意，禁止把端口映射或 `--host` 改成 `0.0.0.0` 暴露给局域网/公网。
+   - 数据持久化在 `./data/` 目录。禁止删除、清空或覆盖 `./data/`，禁止执行 `docker compose down -v` 或 `docker system prune -a`。
+   - 不要将 `./data/`、`.env` 等本地文件提交进 git；保留 `LICENSE`（GPL-3.0）及上游 RustScan 归属信息。
+
+完成后请汇报：访问地址（默认 http://127.0.0.1:6026）、所用构建方式（Compose / build-image.py 降级）、容器镜像大小、API 与自检扫描结果。
+````
 
 ## 快速开始（Docker）
 
