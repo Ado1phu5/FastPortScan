@@ -1,0 +1,46 @@
+name: fastportscan
+
+services:
+  fps:
+    build:
+      context: .
+      dockerfile: Dockerfile.gui
+      args:
+        USE_RSPROXY: "1"
+    image: fastportscan:local
+    container_name: fps
+    restart: unless-stopped
+    init: true
+    entrypoint: ["/usr/local/bin/rustscan-gui"]
+    command: ["--host", "0.0.0.0", "--port", "6026", "--no-open"]
+    ports:
+      # Loopback only by default; do not expose scanner without auth
+      - "127.0.0.1:6026:6026"
+    cap_add:
+      - NET_RAW
+    sysctls:
+      # Keep failed SYN probes from piling up in conntrack (120s -> 15s default)
+      net.netfilter.nf_conntrack_tcp_timeout_syn_sent: "15"
+      net.netfilter.nf_conntrack_tcp_timeout_time_wait: "20"
+      net.ipv4.ip_local_port_range: "1024 65535"
+      net.ipv4.tcp_tw_reuse: "1"
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      RUSTSCAN_DATA_DIR: /data
+      RUSTSCAN_MAX_CONCURRENT: "1"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "echo > /dev/tcp/127.0.0.1/6026"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

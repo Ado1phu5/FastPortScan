@@ -1,0 +1,383 @@
+#![deny(clippy::all)]
+#![warn(clippy::pedantic)]
+#![allow(clippy::doc_markdown, clippy::if_not_else, clippy::non_ascii_literal)]
+
+use rustscan::batch::{scan_runtime, set_up_scanner};
+use rustscan::benchmark::{Benchmark, NamedTimer};
+use rustscan::input::{self, Config, Opts, ScriptsOutput, ScriptsRequired};
+use rustscan::scanner::{HostScan, PortStatus, Scanner};
+use rustscan::scripts::{
+    init_scripts, list_nse_scripts, list_scripts, Host, RunnerOptions, ScriptRunner,
+    SelectedScripts,
+};
+use rustscan::tui::{banner_gradient, print_colored_or_plain, println_safe};
+use rustscan::{detail, funny_opening, warning};
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::string::ToString;
+use std::time::Duration;
+
+use rustscan::address::{parse_targets, Targets};
+
+extern crate dirs;
+
+#[cfg(feature = "tui")]
+mod interactive;
+
+// Where the two banner gradients start on the colour wheel, in degrees.
+const GREEN_HUE: f32 = 120.0;
+const YELLOW_HUE: f32 = 60.0;
+
+#[macro_use]
+extern crate log;
+
+#[cfg(not(tarpaulin_include))]
+#[allow(clippy::too_many_lines)]
+/// Faster Nmap scanning with Rust
+/// If you're looking for the actual scanning, check out the module Scanner
+fn main() {
+    #[cfg(not(unix))]
+    let _ = ansi_term::enable_ansi_support();
+
+    env_logger::init();
+    let mut benchmarks = Benchmark::init();
+    let mut rustscan_bench = NamedTimer::start("RustScan");
+
+    let mut opts: Opts = Opts::read();
+    let config = Config::read(opts.config_path.clone());
+    opts.merge(&config);
+
+    let valid = opts.validate_platform().and(opts.validate_proxy());
+    if let Err(message) = valid.and(opts.validate_nse()).and(opts.validate_tui()) {
+        eprintln!("error: {message}");
+        std::process::exit(2);
+    }
+
+    debug!("Main() `opts` arguments are {opts:?}");
+
+    if opts.nse_list || opts.scripts == ScriptsRequired::List {
+        let list = if opts.nse_list {
+            list_nse_scripts(&opts)
+        } else {
+            list_scripts(&opts)
+        };
+        match list {
+            Ok(list) => println_safe(format_args!("{list}")),
+            Err(e) => exit_with_error(&e.to_string()),
+        }
+        return;
+    }
+
+    #[cfg(feature = "tui")]
+    if opts.tui && !opts.accessible {
+        if let Err(message) = interactive::run(opts) {
+            exit_with_error(&message);
+        }
+        return;
+    }
+    if opts.tui {
+        warning!(
+            "--tui does not work with screen readers, so --accessible turns it off.",
+            opts.greppable,
+            opts.accessible
+        );
+    }
+
+    let json = opts.scripts_output == ScriptsOutput::Json && !opts.greppable;
+    let run_scripts = opts.runs_scripts();
+    // From here on, this silences everything else on stdout, which is what
+    // JSON needs too.
+    opts.greppable |= json;
+
+    let selected = if run_scripts {
+        match init_scripts(&opts) {
+            Ok(selected) => selected,
+            Err(e) if json => exit_with_error(&format!("Initiating scripts failed!\n{e}")),
+            Err(e) => {
+                warning!(
+                    format!("Initiating scripts failed!\n{e}"),
+                    opts.greppable,
+                    opts.accessible
+                );
+                std::process::exit(1);
+            }
+        }
+    } else {
+        SelectedScripts::default()
+    };
+
+    if !opts.greppable && !opts.accessible && !opts.no_banner {
+        print_opening(&opts);
+    }
+
+    for message in &selected.warnings {
+        if json {
+            eprintln!("warning: {message}");
+        } else {
+            warning!(message, opts.greppable, opts.accessible);
+        }
+    }
+
+    let Targets { ips, hostnames, .. } = parse_targets(&opts);
+
+    if ips.is_empty() {
+        if json {
+            exit_with_error("No IPs could be resolved, aborting scan.");
+        }
+        warning!(
+            "No IPs could be resolved, aborting scan.",
+            opts.greppable,
+            opts.accessible
+        );
+        std::process::exit(1);
+    }
+
+    // Hosts whose scripts can run at the same time. A single host has no scan
+    // left to run next to its scripts.
+    let parallel_hosts = usize::from(opts.scripts_parallel).clamp(1, ips.len());
+    let scripts_during_scan = if run_scripts && ips.len() > 1 {
+        parallel_hosts
+    } else {
+        0
+    };
+    // To stderr, so that it also shows in greppable mode.
+    let warn = |message| eprintln!("warning: {message}");
+    let (scanner, batch_size) = match set_up_scanner(&opts, &ips, scripts_during_scan, warn) {
+        Ok(scanner) => scanner,
+        Err(e) => exit_with_error(&e),
+    };
+
+    let runner = (json || run_scripts).then(|| {
+        ScriptRunner::start(
+            selected.scripts,
+            RunnerOptions {
+                parallel: parallel_hosts,
+                timeout: (opts.scripts_timeout > 0)
+                    .then(|| Duration::from_secs(opts.scripts_timeout)),
+                output: opts.scripts_output,
+                accessible: opts.accessible,
+            },
+        )
+    });
+    let mut on_host_done = |host: HostScan| {
+        // Scripts never run against closed ports, but JSON lists them.
+        let is_wanted = json || !host.open_ports.is_empty();
+        if let Some(runner) = runner.as_ref().filter(|_| is_wanted) {
+            runner.submit(Host {
+                ip: host.ip,
+                hostname: hostnames.get(&host.ip).cloned(),
+                open_ports: host.open_ports,
+                closed_ports: opts.closed.then_some(host.closed_ports),
+            });
+        }
+    };
+
+    let mut portscan_bench = NamedTimer::start("Portscan");
+    let scan_result = match run_scan(&scanner, runner.is_some().then_some(&mut on_host_done)) {
+        Ok(scan_result) => scan_result,
+        Err(e) => {
+            eprintln!("error: could not start the scan: {e}");
+            std::process::exit(1);
+        }
+    };
+    portscan_bench.end();
+    benchmarks.push(portscan_bench);
+
+    let mut ports_per_ip: HashMap<IpAddr, Vec<u16>> = HashMap::new();
+    let mut closed_ports_per_ip: HashMap<IpAddr, Vec<u16>> = HashMap::new();
+
+    for status in scan_result {
+        let (map, socket) = match status {
+            PortStatus::Open(socket) => (&mut ports_per_ip, socket),
+            PortStatus::Closed(socket) => (&mut closed_ports_per_ip, socket),
+        };
+        map.entry(socket.ip()).or_default().push(socket.port());
+    }
+
+    if let Some(x) = no_open_ports_warning(&ips, &ports_per_ip, &closed_ports_per_ip, batch_size) {
+        warning!(x, opts.greppable, opts.accessible);
+    }
+
+    // The scripts started during the scan; this is the time left for them.
+    let mut script_bench = NamedTimer::start("Scripts");
+    if let Some(runner) = runner {
+        runner.finish();
+    } else {
+        print_ports(&ports_per_ip);
+    }
+
+    if opts.closed && !json {
+        println_safe(format_args!("closed ports:"));
+        print_ports(&closed_ports_per_ip);
+    }
+
+    // To use the runtime benchmark, run the process as: RUST_LOG=info ./rustscan
+    script_bench.end();
+    benchmarks.push(script_bench);
+    rustscan_bench.end();
+    benchmarks.push(rustscan_bench);
+    debug!("Benchmarks raw {benchmarks:?}");
+    info!("{}", benchmarks.summary());
+}
+
+/// Prints an error that must not be lost in greppable or JSON output.
+fn exit_with_error(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(1);
+}
+
+/// Lists the ports of each host, separated by commas without spaces as Nmap
+/// wants them.
+fn print_ports(ports_per_ip: &HashMap<IpAddr, Vec<u16>>) {
+    for (ip, ports) in ports_per_ip {
+        let ports: Vec<String> = ports.iter().map(ToString::to_string).collect();
+        println_safe(format_args!("{ip} -> [{}]", ports.join(",")));
+    }
+}
+
+/// Builds the hint printed when the scan found no open ports.
+///
+/// A host without open ports is normal when another host answered (a subnet
+/// sweep for one port): replies got through at this batch size and timeout,
+/// so batch size and timeout are unlikely to be the cause. The hint is printed
+/// once, and only when no host answered with an open or, under `--closed`, a
+/// closed port.
+fn no_open_ports_warning(
+    ips: &[IpAddr],
+    ports_per_ip: &HashMap<IpAddr, Vec<u16>>,
+    closed_ports_per_ip: &HashMap<IpAddr, Vec<u16>>,
+    batch_size: usize,
+) -> Option<String> {
+    if !ports_per_ip.is_empty() || !closed_ports_per_ip.is_empty() {
+        return None;
+    }
+
+    let target = match ips {
+        [ip] => format!("for {ip:?}"),
+        _ => format!("on any of the {} addresses", ips.len()),
+    };
+    Some(format!("Looks like I didn't find any open ports {}. This is usually caused by a high batch size.
+        \n*I used {} batch size, consider lowering it with {} or a comfortable number for your system.
+        \n Alternatively, increase the timeout if your ping is high. Rustscan -t 2000 for 2000 milliseconds (2s) timeout.\n",
+        target,
+        batch_size,
+        "'rustscan -b <batch_size> -a <ip address>'"))
+}
+
+/// Runs the scan to completion on a current-thread Tokio runtime.
+///
+/// The scanner drives every socket from a single future and never spawns
+/// tasks, so one thread is all it can use: a current-thread runtime runs the
+/// scan, the I/O driver and the timers on the calling thread, without the
+/// worker threads and cross-thread wake-ups of a multi-threaded runtime.
+///
+/// The runtime only exists for the duration of the scan. Address resolution
+/// (blocking DNS lookups and file reads) happens before it is created, so it
+/// can never stall the scan, and scripts run on threads of their own.
+///
+/// `on_host_done` is called as soon as the scan of a host is done.
+fn run_scan(
+    scanner: &Scanner,
+    on_host_done: Option<&mut (impl FnMut(HostScan) + Send)>,
+) -> std::io::Result<Vec<PortStatus>> {
+    let runtime = scan_runtime()?;
+    Ok(match on_host_done {
+        Some(on_host_done) => runtime.block_on(scanner.run_with_hosts(on_host_done)),
+        None => runtime.block_on(scanner.run_with_status()),
+    })
+}
+
+/// Prints the opening title of RustScan
+#[allow(clippy::items_after_statements, clippy::needless_raw_string_hashes)]
+fn print_opening(opts: &Opts) {
+    debug!("Printing opening");
+    let s = r#".----. .-. .-. .----..---.  .----. .---.   .--.  .-. .-.
+| {}  }| { } |{ {__ {_   _}{ {__  /  ___} / {} \ |  `| |
+| .-. \| {_} |.-._} } | |  .-._} }\     }/  /\  \| |\  |
+`-' `-'`-----'`----'  `-'  `----'  `---' `-'  `-'`-' `-'
+The Modern Day Port Scanner."#;
+
+    print_colored_or_plain(banner_gradient(s, GREEN_HUE), s);
+    let info = r#"________________________________________
+: http://discord.skerritt.blog         :
+: https://github.com/RustScan/RustScan :
+ --------------------------------------"#;
+    print_colored_or_plain(banner_gradient(info, YELLOW_HUE), info);
+    funny_opening!();
+
+    let config_path = opts
+        .config_path
+        .clone()
+        .unwrap_or_else(input::default_config_path);
+
+    detail!(
+        format!("The config file is expected to be at {config_path:?}"),
+        opts.greppable,
+        opts.accessible
+    );
+
+    if opts.config_path.is_none() {
+        let old_config_path = input::old_default_config_path();
+        detail!(
+            format!(
+                "For backwards compatibility, the config file may also be at {old_config_path:?}"
+            ),
+            opts.greppable,
+            opts.accessible
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{no_open_ports_warning, print_opening, Opts};
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+
+    fn hosts(n: u8) -> Vec<IpAddr> {
+        (1..=n).map(|i| IpAddr::from([192, 0, 2, i])).collect()
+    }
+
+    #[test]
+    fn no_open_ports_silent_when_another_host_answered() {
+        // Sweeping a subnet for one port: one host has it open, the rest do not.
+        let ips = hosts(254);
+        let ports_per_ip = HashMap::from([(ips[0], vec![22])]);
+
+        assert!(no_open_ports_warning(&ips, &ports_per_ip, &HashMap::new(), 4500).is_none());
+    }
+
+    #[test]
+    fn no_open_ports_silent_when_a_host_answered_closed() {
+        // With --closed, a refused connection also proves replies get through.
+        let ips = hosts(254);
+        let closed_ports_per_ip = HashMap::from([(ips[0], vec![443])]);
+
+        assert!(no_open_ports_warning(&ips, &HashMap::new(), &closed_ports_per_ip, 4500).is_none());
+    }
+
+    #[test]
+    fn no_open_ports_warns_once_when_nothing_found() {
+        let warning = no_open_ports_warning(&hosts(254), &HashMap::new(), &HashMap::new(), 4500);
+
+        let warning = warning.expect("one hint when nothing was found");
+        assert!(warning.contains("on any of the 254 addresses."));
+        assert!(warning.contains("4500 batch size"));
+    }
+
+    #[test]
+    fn no_open_ports_names_the_single_host() {
+        let warning = no_open_ports_warning(&hosts(1), &HashMap::new(), &HashMap::new(), 4500);
+
+        let warning = warning.expect("one hint for the single host");
+        assert!(warning.contains("for 192.0.2.1."));
+    }
+
+    #[test]
+    fn test_print_opening_no_panic() {
+        let opts = Opts::default();
+        // print opening should not panic
+        print_opening(&opts);
+    }
+}

@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable with clippy
+        run: rustup update stable --component clippy && rustup default stable
+      - name: Install nmap (script runner tests)
+        run: sudo apt-get update && sudo apt-get install -y nmap
+      - name: Test (with GUI)
+        run: cargo test --locked --features gui
+      - name: Clippy (strict, GUI targets)
+        run: cargo clippy --locked --features gui --all-targets -- -D warnings
+      - name: Build release binaries
+        run: cargo build --locked --release --features gui

@@ -1,0 +1,103 @@
+[package]
+name = "rustscan"
+version = "2.4.1"
+authors = ["Autumn <autumn@skerritt.blog>"]
+edition = "2018"
+description = "FastPortScan (FPS) - fast port scanner with a local web workbench, based on RustScan"
+repository = "https://github.com/Ado1phu5/FastPortScan"
+license = "GPL-3.0-only"
+keywords = ["port", "scanning", "nmap"]
+categories = ["command-line-utilities"]
+readme = "README.md"
+exclude = [
+    ".github/*",
+    "pictures/*",
+    "rustscan-debbuilder/*",
+]
+
+[dependencies]
+clap = { version = "4.6.1", features = ["derive", "wrap_help"] }
+colored = "3.1.1"
+# Async runtime for the scanner. hickory-resolver already depends on tokio, so
+# this adds no crates; only the features the scanner itself uses are listed.
+# `macros`, `sync` and `rt-multi-thread` are needed by the optional `gui` server.
+tokio = { version = "1.53.3", features = ["rt", "net", "time", "io-util", "macros", "sync", "rt-multi-thread", "signal"] }
+# HTTP server for the optional `gui` feature (see `src/gui`).
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+# Only `FuturesUnordered`/`StreamExt` are used; the executor is not needed.
+futures = { version = "0.3", default-features = false, features = ["std"] }
+log = "0.4.32"
+env_logger = "0.11.10"
+anstream = "=1.0.0"
+dirs = "7.0.0"
+gcd = "2.0.1"
+rand = "0.10.1"
+colorful = "0.3.2"
+ansi_term = "0.12.1"
+toml = "1.1.2"
+serde = "1.0.124"
+serde_derive = "1.0.116"
+serde_json = "1.0.139"
+cidr-utils = "0.7.1"
+itertools = "0.15.0"
+hickory-resolver = { version = "0.24.3", features = ["dns-over-rustls"] }
+anyhow = "1.0.40"
+once_cell = "1.21.4"
+# For `--proxy` URLs. hickory-resolver already depends on both.
+url = "2.5"
+percent-encoding = "2.3"
+# Reads Nmap's XML output for `--nse`.
+roxmltree = "0.21"
+# For `--tui`, see the `tui` feature.
+ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
+unicode-width = { version = "0.2", optional = true }
+
+[features]
+# The interactive mode, `--tui`. Off by default to keep the binary small.
+tui = ["dep:ratatui", "dep:unicode-width"]
+# The local web GUI, served by the `rustscan-gui` binary.
+gui = ["dep:axum"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# Only used to raise the open-file limit (`ulimit`) on Unix.
+rlimit = "0.12.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Raw sockets for the SYN scan. Tokio already depends on it.
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+parameterized = "2.0.0"
+criterion = { version = "0.8", features = ["html_reports"] }
+# A terminal to run `--tui` in.
+portable-pty = "0.9"
+vt100 = "0.18"
+
+[package.metadata.deb]
+depends = "$auto, nmap"
+section = "rust"
+
+[profile.release]
+lto = true
+strip = true
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[[bin]]
+name = "rustscan"
+path = "src/main.rs"
+
+[[bin]]
+name = "rustscan-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tarpaulin_include)"] }
+
+[[bench]]
+name = "benchmark_helpers"
+harness = false

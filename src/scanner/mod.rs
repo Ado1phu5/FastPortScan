@@ -1,0 +1,1238 @@
+//! Core functionality for actual scanning behaviour.
+use crate::generated::get_parsed_data;
+use crate::port_strategy::PortStrategy;
+use crate::tui::{colors_enabled, println_safe};
+use log::{debug, error};
+
+mod socket_iterator;
+use socket_iterator::{GroupedSocketIterator, SocketIterator};
+
+mod host_tracker;
+pub use host_tracker::HostScan;
+use host_tracker::HostTracker;
+
+mod errors;
+use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors, TOO_MANY_FILES};
+
+mod adaptive;
+mod timing;
+use timing::Timing;
+
+mod proxy;
+pub use proxy::{probe_proxy, Proxy, ProxyProbe, ProxyUrl};
+
+#[cfg_attr(not(target_os = "linux"), path = "syn_unsupported.rs")]
+mod syn;
+pub use syn::check_syn_scan;
+#[cfg(target_os = "linux")]
+mod packet_ring;
+
+use colored::Colorize;
+use futures::future::FutureExt;
+use futures::stream::{FuturesUnordered, StreamExt};
+use itertools::iproduct;
+use std::collections::BTreeMap;
+use std::future::poll_fn;
+use std::task::Poll;
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr},
+    num::{NonZeroU8, NonZeroUsize},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::io::Interest;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::{sleep, timeout};
+
+/// How many sockets the scan starts or finishes (counted together) between
+/// two polls of the runtime's I/O driver; see `Scanner::scan_sockets`.
+///
+/// Every round ends with a non-blocking poll of the OS selector, so this
+/// keeps the overhead far below 1% while bounding the time between two
+/// polls to about a millisecond on Linux.
+const WORK_PER_TURN: usize = 128;
+
+/// Resolves once `flag` is set, or never if `flag` is `None` (the default, so
+/// non-cancellable scans pay no timer or wakeup overhead).
+async fn cancel_requested(flag: Option<Arc<AtomicBool>>) {
+    match flag {
+        Some(flag) => {
+            while !flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Keeps the generated order, including duplicate ports, while removing exclusions.
+// Keep the bitmap out of the async polling frame, which runs on every wake.
+#[inline(never)]
+fn filter_excluded_ports(mut ports: Vec<u16>, excluded: &[u16]) -> Vec<u16> {
+    if excluded.is_empty() {
+        return ports;
+    }
+
+    // Bitmap setup costs more than membership checks on short port lists.
+    if ports.len() < 64 {
+        ports.retain(|port| !excluded.contains(port));
+        return ports;
+    }
+
+    // The complete u16 port space fits in an 8 KiB bitmap.
+    let mut excluded_bits = [0_u64; 1024];
+    for &port in excluded {
+        excluded_bits[usize::from(port) / 64] |= 1 << (port % 64);
+    }
+    ports.retain(|&port| excluded_bits[usize::from(port) / 64] & (1 << (port % 64)) == 0);
+    ports
+}
+
+/// UDP payload lookup: port -> payload bytes
+///
+/// `get_parsed_data()` returns a `&'static BTreeMap<...>`, so we can store
+/// references to the payload bytes without cloning them.
+#[doc(hidden)]
+pub type UdpPayloadLookup = HashMap<u16, &'static [u8]>;
+
+#[doc(hidden)]
+pub fn build_udp_payload_lookup(udp_map: &'static BTreeMap<Vec<u16>, Vec<u8>>) -> UdpPayloadLookup {
+    let mut lookup: UdpPayloadLookup = HashMap::new();
+
+    for (ports, payload_vec) in udp_map.iter() {
+        let payload: &'static [u8] = payload_vec.as_slice();
+        for &port in ports.iter() {
+            // Preserve existing behavior: if duplicates exist, last insert wins.
+            lookup.insert(port, payload);
+        }
+    }
+
+    lookup
+}
+
+/// The class for the scanner
+/// IP is data type IpAddr and is the IP address
+/// start & end is where the port scan starts and ends
+/// batch_size is how many ports at a time should be scanned
+/// Timeout is the time RustScan should wait before declaring a port closed. As datatype Duration.
+/// greppable is whether or not RustScan should print things, or wait until the end to print only the ip and open ports.
+///
+/// # Runtime
+///
+/// The futures returned by [`Scanner::run`] and [`Scanner::run_with_status`]
+/// use Tokio sockets and timers, so they must be polled from within a
+/// [Tokio](https://docs.rs/tokio) runtime that has both the I/O and the time
+/// drivers enabled (for example `#[tokio::main]`, or a runtime built with
+/// `enable_all()`). Polling them from another executor panics.
+///
+/// The scan never spawns tasks: every socket is driven from the one future
+/// you await, so a current-thread runtime is enough (it is what the
+/// `rustscan` binary uses), and the future is `Send` if you prefer to spawn
+/// it on a multi-threaded runtime.
+#[cfg(not(tarpaulin_include))]
+#[derive(Debug)]
+pub struct Scanner {
+    ips: Vec<IpAddr>,
+    batch_size: usize,
+    timeout: Duration,
+    tries: NonZeroU8,
+    greppable: bool,
+    port_strategy: PortStrategy,
+    accessible: bool,
+    exclude_ports: Vec<u16>,
+    udp: bool,
+    print_open_ports: bool,
+    report_closed: bool,
+    interval: Duration,
+    host_group: usize,
+    stop_after: Option<NonZeroUsize>,
+    proxy: Option<Proxy>,
+    syn: bool,
+    adaptive: bool,
+    /// Optional external cancellation flag (used by the GUI's cancel API).
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+/// What a scan has found so far.
+struct ScanResults<'c> {
+    found_sockets: Vec<PortStatus>,
+    open_ports: usize,
+    stop_after: Option<NonZeroUsize>,
+    cancel: Option<Arc<AtomicBool>>,
+    errors: ScanErrors,
+    /// Only there if somebody wants to know when a host is done.
+    hosts: Option<HostTracker<'c>>,
+    on_event: Option<EventCallback<'c>>,
+}
+
+impl ScanResults<'_> {
+    fn new(
+        stop_after: Option<NonZeroUsize>,
+        cancel: Option<Arc<AtomicBool>>,
+        errors: ScanErrors,
+    ) -> Self {
+        Self {
+            found_sockets: Vec::new(),
+            open_ports: 0,
+            stop_after,
+            cancel,
+            errors,
+            hosts: None,
+            on_event: None,
+        }
+    }
+
+    /// Whether an external caller asked to stop the scan right away.
+    #[inline]
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel.clone()
+    }
+
+    /// Takes the number of ports that the scan is about to try on each host.
+    fn start(&mut self, ports_per_host: usize) {
+        if let Some(on_event) = &mut self.on_event {
+            on_event(ScanEvent::Started { ports_per_host });
+        }
+    }
+
+    /// Records the outcome of one socket. Returns whether the scan can stop
+    /// because it has found enough open ports.
+    fn record(&mut self, ip: IpAddr, result: io::Result<PortStatus>) -> bool {
+        if self.cancelled() {
+            return true;
+        }
+        if let Some(hosts) = &mut self.hosts {
+            hosts.record(ip, &result);
+        }
+        if let Some(on_event) = &mut self.on_event {
+            let status = result.as_ref().ok().copied();
+            on_event(ScanEvent::Scanned { ip, status });
+        }
+        match result {
+            Ok(status) => {
+                self.found_sockets.push(status);
+                self.open_ports += usize::from(matches!(status, PortStatus::Open(_)));
+                self.found_enough()
+            }
+            Err(error) => {
+                self.errors.record(error);
+                false
+            }
+        }
+    }
+
+    /// Whether the scan has found the number of open ports asked for with
+    /// [`Scanner::with_stop_after`]. Never true without it.
+    fn found_enough(&self) -> bool {
+        self.stop_after
+            .is_some_and(|count| self.open_ports >= count.get())
+    }
+
+    /// Reports the hosts that are left, and returns what was found.
+    fn finish(mut self) -> Vec<PortStatus> {
+        if let Some(hosts) = self.hosts.take() {
+            hosts.finish();
+        }
+        debug!(
+            "Typical socket connection errors {:?}",
+            self.errors.messages()
+        );
+        debug!("Sockets found: {:?}", self.found_sockets);
+        self.found_sockets
+    }
+}
+
+/// The outcome for a single socket, as returned by [`Scanner::run_with_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortStatus {
+    /// The TCP connection succeeded, or the UDP target answered.
+    Open(SocketAddr),
+    /// The target actively refused the TCP connection (for example with a
+    /// RST). Only reported when [`Scanner::with_closed_ports`] is enabled.
+    Closed(SocketAddr),
+}
+
+/// A step of a running scan, for [`Scanner::run_with_events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScanEvent {
+    /// The scan starts, with this many ports to scan on each host.
+    Started { ports_per_host: usize },
+    /// One port of the host `ip` is done. `status` is `None` if the port gave
+    /// no answer, or is closed and the scanner does not report closed ports.
+    Scanned {
+        ip: IpAddr,
+        status: Option<PortStatus>,
+    },
+}
+
+type HostCallback<'c> = &'c mut (dyn FnMut(HostScan) + Send);
+type EventCallback<'c> = &'c mut (dyn FnMut(ScanEvent) + Send);
+
+// Allowing too many arguments for clippy.
+#[allow(clippy::too_many_arguments)]
+impl Scanner {
+    pub fn new(
+        ips: &[IpAddr],
+        batch_size: usize,
+        timeout: Duration,
+        tries: u8,
+        greppable: bool,
+        port_strategy: PortStrategy,
+        accessible: bool,
+        exclude_ports: Vec<u16>,
+        udp: bool,
+    ) -> Self {
+        Self {
+            batch_size,
+            timeout,
+            tries: NonZeroU8::new(std::cmp::max(tries, 1)).unwrap(),
+            greppable,
+            port_strategy,
+            ips: ips.iter().map(ToOwned::to_owned).collect(),
+            accessible,
+            exclude_ports,
+            udp,
+            print_open_ports: false,
+            report_closed: false,
+            interval: Duration::ZERO,
+            host_group: 0,
+            stop_after: None,
+            proxy: None,
+            syn: false,
+            adaptive: false,
+            cancel: None,
+        }
+    }
+
+    /// Enables the CLI's incremental open-port output.
+    ///
+    /// Library callers are quiet by default and can inspect the sockets returned by [`Self::run`].
+    #[must_use]
+    pub fn with_open_port_output(mut self) -> Self {
+        self.print_open_ports = true;
+        self
+    }
+
+    /// Disables the CLI's per-port stdout printing (for GUI/API callers that
+    /// consume results through callbacks instead).
+    #[must_use]
+    pub fn with_quiet_output(mut self) -> Self {
+        self.print_open_ports = false;
+        self
+    }
+
+    /// Sets an external flag that stops the scan as soon as it is set, dropping
+    /// in-flight probes instead of waiting for the current batch to finish.
+    #[must_use]
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    /// Also reports TCP ports that actively refuse the connection, as
+    /// [`PortStatus::Closed`] from [`Self::run_with_status`].
+    ///
+    /// Ports that time out are still treated as filtered and are not reported.
+    /// UDP scans never report closed ports.
+    #[must_use]
+    pub fn with_closed_ports(mut self) -> Self {
+        self.report_closed = true;
+        self
+    }
+
+    /// Waits `interval` after scanning one port (on every address) before
+    /// scanning the next port, for slow, low-noise scans.
+    ///
+    /// Within a port, up to `batch_size` addresses are still scanned
+    /// concurrently. A zero interval (the default) scans all sockets in
+    /// batches without any delay.
+    #[must_use]
+    pub fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval;
+        self
+    }
+
+    /// Scans `hosts` addresses at a time instead of all of them together, so
+    /// that the first ones are done long before the last ones. Zero (the
+    /// default) scans all of them together.
+    ///
+    /// The scan takes as long either way, but with fewer hosts to spread the
+    /// batch over, each one gets more connections at the same time.
+    #[must_use]
+    pub fn with_host_group(mut self, hosts: usize) -> Self {
+        self.host_group = hosts;
+        self
+    }
+
+    /// Ends the scan as soon as `count` open ports have been found, counted
+    /// over all addresses. Connection attempts still in flight are dropped.
+    #[must_use]
+    pub fn with_stop_after(mut self, count: NonZeroUsize) -> Self {
+        self.stop_after = Some(count);
+        self
+    }
+
+    /// Connects to the targets through a SOCKS5 proxy instead of directly.
+    ///
+    /// The timeout then covers connecting to the proxy as well. UDP scans
+    /// don't use the proxy.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Proxy) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    /// Scans TCP ports with SYN probes (a "half-open" scan) instead of
+    /// connecting to them. UDP scans and scans through a proxy ignore this.
+    ///
+    /// This needs Linux and permission to open raw sockets. The scanner runs
+    /// a connect scan when they are not available; call [`check_syn_scan`]
+    /// first to find out. A SYN scan uses no file descriptor per port, so
+    /// `batch_size` need not stay below the open file limit.
+    #[must_use]
+    pub fn with_syn_scan(mut self) -> Self {
+        self.syn = true;
+        self
+    }
+
+    /// Adjusts the timing to the answers of the targets.
+    ///
+    /// The timeout given to [`Self::new`] is then the longest one, and a host
+    /// that answers quickly gets a shorter one. `batch_size` is the largest
+    /// batch size, which is lowered if many answers are lost or if the system
+    /// runs out of file descriptors. Ports that don't answer within a
+    /// shorter timeout are tried at least twice.
+    ///
+    /// UDP scans and scans through a proxy ignore this, and on Windows so do
+    /// scans that report closed ports.
+    #[must_use]
+    pub fn with_adaptive_timing(mut self) -> Self {
+        self.adaptive = true;
+        self
+    }
+
+    /// Runs scan_range with chunk sizes
+    /// If you want to run RustScan normally, this is the entry point used
+    /// Returns all open sockets.
+    pub async fn run(&self) -> Vec<SocketAddr> {
+        self.run_with_status()
+            .await
+            .into_iter()
+            .filter_map(|status| match status {
+                PortStatus::Open(socket) => Some(socket),
+                PortStatus::Closed(_) => None,
+            })
+            .collect()
+    }
+
+    /// Like [`Self::run`], but returns the status of every socket that gave a
+    /// definitive answer: open sockets, plus closed sockets when
+    /// [`Self::with_closed_ports`] is enabled.
+    pub async fn run_with_status(&self) -> Vec<PortStatus> {
+        self.run_unconstrained(None, None).await
+    }
+
+    /// Like [`Self::run_with_status`], and also calls `on_host_done` as soon as
+    /// the last port of a host has been scanned, while the scan of other hosts
+    /// goes on. Hosts without any result are left out.
+    ///
+    /// The scan waits for `on_host_done`, so it should return quickly.
+    pub async fn run_with_hosts(
+        &self,
+        on_host_done: &mut (dyn FnMut(HostScan) + Send),
+    ) -> Vec<PortStatus> {
+        self.run_unconstrained(Some(on_host_done), None).await
+    }
+
+    /// Like [`Self::run_with_status`], and also calls `on_event` for every port
+    /// as soon as it is scanned, to show the progress of the scan.
+    ///
+    /// The scan waits for `on_event`, so it should return quickly. To end the
+    /// scan early, drop the future.
+    pub async fn run_with_events(
+        &self,
+        on_event: &mut (dyn FnMut(ScanEvent) + Send),
+    ) -> Vec<PortStatus> {
+        self.run_unconstrained(None, Some(on_event)).await
+    }
+
+    /// Calls `on_event` for every port as soon as it is scanned, and
+    /// `on_host_done` as soon as the last port of a host has been scanned.
+    /// Lets a caller stream results per port and still know when each host
+    /// is complete.
+    ///
+    /// The scan waits for both callbacks, so they should return quickly.
+    pub async fn run_with_hosts_and_events(
+        &self,
+        on_host_done: &mut (dyn FnMut(HostScan) + Send),
+        on_event: &mut (dyn FnMut(ScanEvent) + Send),
+    ) -> Vec<PortStatus> {
+        self.run_unconstrained(Some(on_host_done), Some(on_event))
+            .await
+    }
+
+    async fn run_unconstrained<'c>(
+        &self,
+        on_host_done: Option<HostCallback<'c>>,
+        on_event: Option<EventCallback<'c>>,
+    ) -> Vec<PortStatus> {
+        // Every in-flight socket is polled from this single future through a
+        // `FuturesUnordered`. Under Tokio's cooperative budget the future
+        // would be forced to yield after ~128 sockets made progress, and the
+        // `FuturesUnordered` would then re-poll every other ready socket just
+        // to have it return `Pending` again. Opt out; `scan_sockets` yields to
+        // the runtime by itself, in rounds of `WORK_PER_TURN` sockets.
+        tokio::task::unconstrained(self.scan(on_host_done, on_event)).await
+    }
+
+    async fn scan<'c>(
+        &self,
+        on_host_done: Option<HostCallback<'c>>,
+        on_event: Option<EventCallback<'c>>,
+    ) -> Vec<PortStatus> {
+        let ports = filter_excluded_ports(self.port_strategy.order(), &self.exclude_ports);
+        let errors = ScanErrors::new(log::log_enabled!(log::Level::Debug), self.ips.len() * 1000);
+        let mut results = ScanResults::new(self.stop_after, self.cancel.clone(), errors);
+        results.hosts = on_host_done.map(|callback| HostTracker::new(ports.len(), callback));
+        results.on_event = on_event;
+
+        // Build UDP payload lookup once (only if we are scanning UDP).
+        // This avoids cloning a big map into every spawned future and turns
+        // payload selection from O(n) to O(1).
+        let udp_payloads: Option<Arc<UdpPayloadLookup>> = if self.udp {
+            Some(Arc::new(build_udp_payload_lookup(get_parsed_data())))
+        } else {
+            None
+        };
+
+        debug!("Start scanning sockets. \nBatch size {}\nNumber of ip-s {}\nNumber of ports {}\nTargets all together {}\nInterval between ports {:?}",
+            self.batch_size,
+            self.ips.len(),
+            ports.len(),
+            (self.ips.len() * ports.len()),
+            self.interval);
+
+        // SYN probes cannot be sent through a proxy, and must not bypass it.
+        if self.syn && !self.udp && self.proxy.is_none() {
+            // Boxed, to keep the future of the other scans small.
+            match Box::pin(self.syn_scan(&ports, &mut results)).await {
+                Ok(()) => return results.finish(),
+                Err(e) => error!("No SYN scan possible, running a connect scan instead: {e}"),
+            }
+        }
+
+        results.start(ports.len());
+
+        // Windows takes about a second to report a closed port, which is far
+        // longer than an open port needs to answer.
+        let is_too_early = cfg!(windows) && self.report_closed;
+        let timing = (self.adaptive && !self.udp && self.proxy.is_none() && !is_too_early)
+            .then(|| Mutex::new(self.timing()));
+        let groups = self.host_groups(&self.ips);
+
+        if self.interval.is_zero() {
+            // The next group starts while the last sockets of the one before
+            // are still in flight, so the batch stays full.
+            let sockets = GroupedSocketIterator::new(groups, &ports);
+            self.scan_batches(sockets, &udp_payloads, timing.as_ref(), &mut results)
+                .await;
+        } else {
+            // Scan one port (on every address of the group) at a time and wait
+            // `interval` before moving on to the next port.
+            for (i, (ips, port)) in iproduct!(groups, &ports).enumerate() {
+                if i > 0 {
+                    sleep(self.interval).await;
+                }
+                let sockets = SocketIterator::new(ips, std::slice::from_ref(port));
+                self.scan_batches(sockets, &udp_payloads, timing.as_ref(), &mut results)
+                    .await;
+                if results.found_enough() || results.cancelled() {
+                    break;
+                }
+            }
+        }
+
+        results.finish()
+    }
+
+    /// Splits `ips` into the groups that are scanned one after another.
+    fn host_groups<'i>(&self, ips: &'i [IpAddr]) -> std::slice::Chunks<'i, IpAddr> {
+        ips.chunks(match self.host_group {
+            0 => ips.len().max(1),
+            hosts => hosts,
+        })
+    }
+
+    fn timing(&self) -> Timing {
+        Timing::new(
+            self.batch_size,
+            self.timeout,
+            self.tries.get(),
+            self.adaptive,
+        )
+    }
+
+    async fn scan_batches(
+        &self,
+        sockets: impl Iterator<Item = SocketAddr>,
+        udp_payloads: &Option<Arc<UdpPayloadLookup>>,
+        timing: Option<&Mutex<Timing>>,
+        results: &mut ScanResults<'_>,
+    ) {
+        match timing {
+            // Boxed, to keep the future of the other scans small.
+            Some(timing) => Box::pin(self.scan_adaptively(sockets, timing, results)).await,
+            None => self.scan_sockets(sockets, udp_payloads, results).await,
+        }
+    }
+
+    /// Scans every socket yielded by `sockets`, keeping at most `batch_size`
+    /// connection attempts in flight.
+    ///
+    /// Starts sockets and handles finished ones in rounds of at most
+    /// [`WORK_PER_TURN`] of either, and lets the runtime poll for I/O and fire
+    /// timers between rounds. One poll of the scan future otherwise lasts
+    /// until no socket is ready, which can take long: starting a whole large
+    /// batch at once, or a run of UDP probes that all finish straight away.
+    /// Sockets that finish in the meantime are only noticed once the poll
+    /// ends, so their results come late, and if the poll outlasts the timeout
+    /// their timers fire before their answers are seen.
+    ///
+    /// Returns early once [`Self::with_stop_after`]'s count is reached.
+    async fn scan_sockets(
+        &self,
+        mut sockets: impl Iterator<Item = SocketAddr>,
+        udp_payloads: &Option<Arc<UdpPayloadLookup>>,
+        results: &mut ScanResults<'_>,
+    ) {
+        let mut ftrs = FuturesUnordered::new();
+
+        loop {
+            if results.cancelled() {
+                return;
+            }
+            let mut work = 0;
+            while work < WORK_PER_TURN {
+                if results.cancelled() {
+                    return;
+                }
+                let mut started = false;
+                if ftrs.len() < self.batch_size {
+                    if let Some(socket) = sockets.next() {
+                        // `map` keeps the future small, an `async` block would
+                        // hold the scan twice.
+                        let ip = socket.ip();
+                        let scan = self.scan_socket(socket, udp_payloads.clone());
+                        ftrs.push(scan.map(move |result| (ip, result)));
+                        started = true;
+                        work += 1;
+                    }
+                }
+
+                // Poll once without waiting; this starts the new socket.
+                match poll_fn(|cx| Poll::Ready(ftrs.poll_next_unpin(cx))).await {
+                    Poll::Ready(Some((ip, result))) => {
+                        if results.record(ip, result) {
+                            return;
+                        }
+                        work += 1;
+                    }
+                    // Nothing in flight and nothing left to start.
+                    Poll::Ready(None) => return,
+                    // Nothing has finished; keep starting sockets while there is room.
+                    Poll::Pending if started => {}
+                    Poll::Pending => break,
+                }
+            }
+
+            if work >= WORK_PER_TURN {
+                tokio::task::yield_now().await;
+            } else {
+                // The batch is full (or complete) and every socket in it is
+                // waiting on the network. A cancel aborts this wait at once,
+                // instead of waiting for a socket timeout.
+                tokio::select! {
+                    next = ftrs.next() => match next {
+                        Some((ip, result)) => {
+                            if results.record(ip, result) {
+                                return;
+                            }
+                        }
+                        None => return,
+                    },
+                    _ = cancel_requested(results.cancel_flag()) => return,
+                }
+            }
+        }
+    }
+
+    /// Given a socket, scan it self.tries times.
+    /// Turns the address into a SocketAddr
+    /// Deals with the `<result>` type
+    /// Panics if the OS reports descriptor exhaustion.
+    /// Other failures retain their I/O error, with target context for debug diagnostics.
+    /// If no errors occur, it returns the port number in Result to signify the port is open.
+    /// This function mainly deals with the logic of Results handling.
+    /// # Example
+    ///
+    /// ```compile_fail
+    /// scanner.scan_socket(socket)
+    /// ```
+    ///
+    /// Note: `self` must contain `self.ip`.
+    async fn scan_socket(
+        &self,
+        socket: SocketAddr,
+        udp_payloads: Option<Arc<UdpPayloadLookup>>,
+    ) -> io::Result<PortStatus> {
+        if self.udp {
+            return self.scan_udp_socket(socket, udp_payloads).await;
+        }
+
+        let tries = self.tries.get();
+        for nr_try in 1..=tries {
+            match self.connect(socket).await {
+                Ok(tcp_stream) => {
+                    debug!("Connection was successful, shutting down stream {}", socket);
+                    if let Err(e) = shutdown_both(tcp_stream) {
+                        debug!("Shutdown stream error {}", e);
+                    }
+                    self.fmt_ports(socket);
+
+                    debug!("Return Ok after {nr_try} tries");
+                    return Ok(PortStatus::Open(socket));
+                }
+                Err(e) => {
+                    // A refused connection is a definitive answer, so there is
+                    // no point in retrying it.
+                    if self.report_closed && e.kind() == io::ErrorKind::ConnectionRefused {
+                        self.fmt_closed_port(socket);
+                        return Ok(PortStatus::Closed(socket));
+                    }
+
+                    assert!(!is_descriptor_exhaustion(&e), "{}", TOO_MANY_FILES);
+
+                    if nr_try == tries {
+                        return Err(diagnostic_error(
+                            e,
+                            socket.ip(),
+                            log::log_enabled!(log::Level::Debug),
+                        ));
+                    }
+                }
+            };
+        }
+        unreachable!();
+    }
+
+    async fn scan_udp_socket(
+        &self,
+        socket: SocketAddr,
+        udp_payloads: Option<Arc<UdpPayloadLookup>>,
+    ) -> io::Result<PortStatus> {
+        let payload: &[u8] = udp_payloads
+            .as_ref()
+            .and_then(|m| m.get(&socket.port()).copied())
+            .unwrap_or(b"");
+
+        let tries = self.tries.get();
+        for _ in 1..=tries {
+            match self.udp_scan(socket, payload, self.timeout).await {
+                Ok(true) => return Ok(PortStatus::Open(socket)),
+                Ok(false) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(io::Error::other(format!(
+            "UDP scan timed-out for all tries on socket {socket}"
+        )))
+    }
+
+    /// Performs the connection to the socket with timeout
+    /// # Example
+    ///
+    /// ```compile_fail
+    /// # use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+    /// let port: u16 = 80;
+    /// // ip is an IpAddr type
+    /// let ip = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
+    /// let socket = SocketAddr::new(ip, port);
+    /// scanner.connect(socket);
+    /// // returns Result which is either Ok(stream) for port is open, or Er for port is closed.
+    /// // Timeout occurs after self.timeout seconds
+    /// ```
+    ///
+    async fn connect(&self, socket: SocketAddr) -> io::Result<TcpStream> {
+        let connect = async {
+            match &self.proxy {
+                // Boxed to keep the state of direct connections small.
+                Some(proxy) => Box::pin(proxy.connect(socket)).await,
+                None => TcpStream::connect(socket).await,
+            }
+        };
+        timeout(self.timeout, connect)
+            .await
+            .unwrap_or_else(|_elapsed| Err(timed_out()))
+    }
+
+    /// Binds a non-blocking UDP socket on the unspecified address of the
+    /// target's address family, so we can send and receive packets.
+    fn udp_bind(socket: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        let local_addr = match socket {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+
+        let udp_socket = std::net::UdpSocket::bind(local_addr)?;
+        udp_socket.set_nonblocking(true)?;
+        Ok(udp_socket)
+    }
+
+    /// Performs a UDP scan on the specified socket with a payload and wait duration
+    /// # Example
+    ///
+    /// ```compile_fail
+    /// # use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+    /// # use std::time::Duration;
+    /// let port: u16 = 123;
+    /// // ip is an IpAddr type
+    /// let ip = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
+    /// let socket = SocketAddr::new(ip, port);
+    /// let payload = vec![0, 1, 2, 3];
+    /// let wait = Duration::from_secs(1);
+    /// let result = scanner.udp_scan(socket, payload, wait).await;
+    /// // returns Result which is either Ok(true) if response received, or Ok(false) if timed out.
+    /// // Err is returned for other I/O errors.
+    async fn udp_scan(
+        &self,
+        socket: SocketAddr,
+        payload: &[u8],
+        wait: Duration,
+    ) -> io::Result<bool> {
+        let udp_socket = match Self::udp_bind(socket) {
+            Ok(udp_socket) => udp_socket,
+            Err(e) => {
+                debug!("Error binding UDP socket: {e:?}");
+                return Err(e);
+            }
+        };
+        let mut buf = [0u8; 1024];
+
+        udp_socket.connect(socket)?;
+
+        // Send the probe and try the first receive straight away, as
+        // async-std did. Tokio's readiness-based I/O would first wait for the
+        // reactor to report the socket ready, costing every probe extra trips
+        // through the event loop, while the probe can almost always be sent
+        // immediately and, on the local host, the answer (often an ICMP "port
+        // unreachable", seen as a refused connection) is usually already
+        // there when the send returns. The socket is only registered with
+        // Tokio when we really have to wait.
+        let sent = match udp_socket.send(payload) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(e) => return Err(e),
+        };
+        let early = if sent {
+            udp_socket.recv(&mut buf)
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
+        };
+
+        let received = match early {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let udp_socket = UdpSocket::from_std(udp_socket)?;
+                if !sent {
+                    udp_socket.send(payload).await?;
+                }
+                match timeout(wait, recv_or_error(&udp_socket, &mut buf)).await {
+                    Ok(received) => received,
+                    // Nothing came back in time.
+                    Err(_elapsed) => return Ok(false),
+                }
+            }
+            early => early,
+        };
+
+        match received {
+            Ok(size) => {
+                debug!("Received {size} bytes");
+                self.fmt_ports(socket);
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Formats and prints the port status
+    fn fmt_ports(&self, socket: SocketAddr) {
+        if self.print_open_ports && !self.greppable {
+            if self.accessible || !colors_enabled() {
+                println_safe(format_args!("Open {socket}"));
+            } else {
+                println_safe(format_args!("Open {}", socket.to_string().purple()));
+            }
+        }
+    }
+
+    /// Prints a closed port (CLI output only, never in greppable mode).
+    fn fmt_closed_port(&self, socket: SocketAddr) {
+        if self.print_open_ports && !self.greppable {
+            if self.accessible || !colors_enabled() {
+                println_safe(format_args!("Closed {socket}"));
+            } else {
+                println_safe(format_args!("Closed {}", socket.to_string().red()));
+            }
+        }
+    }
+}
+
+/// Shuts down both halves of a connected stream before it is closed, as the
+/// async-std implementation did (`TcpStream::shutdown(Shutdown::Both)`).
+///
+/// Tokio only offers an asynchronous write-side shutdown, so take the socket
+/// back from the reactor and shut it down synchronously instead.
+fn shutdown_both(stream: TcpStream) -> io::Result<()> {
+    stream.into_std()?.shutdown(Shutdown::Both)
+}
+
+/// Waits for a datagram on a connected UDP socket, or for the error the
+/// system queued for it: an ICMP "port unreachable" is reported as a refused
+/// connection, which is how closed UDP ports are told apart from filtered
+/// ones.
+///
+/// `UdpSocket::recv` alone does not do this on Linux: a queued ICMP error
+/// only raises `EPOLLERR`, which Tokio does not count as readable, so `recv`
+/// would sleep until the timeout. async-io treated `EPOLLERR` as readable.
+async fn recv_or_error(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        let ready = socket.ready(Interest::READABLE | Interest::ERROR).await?;
+
+        if ready.is_readable() {
+            match socket.try_recv(buf) {
+                // A spurious wake-up; wait again (unless the socket is closed
+                // for reading, which would wake us up forever).
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !ready.is_read_closed() => {}
+                received => return received,
+            }
+        }
+
+        if ready.is_error() {
+            // Take (and clear) the queued error. `WouldBlock` when there is
+            // none makes Tokio clear the error readiness, so this cannot spin.
+            let queued = socket.try_io(Interest::ERROR, || {
+                socket
+                    .take_error()?
+                    .map_or_else(|| Err(io::ErrorKind::WouldBlock.into()), Ok)
+            });
+            match queued {
+                Ok(error) => return Err(error),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// The error reported for a connection attempt that hit the timeout; the same
+/// kind and message async-std's `io::timeout` used.
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "future timed out")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::input::{PortRanges, ScanOrder};
+    use std::collections::HashSet;
+
+    // These tests never open sockets: they only build a `Scanner` (and its
+    // futures), run a scan that has no socket to scan, or inspect the payload
+    // table generated by build.rs.
+
+    fn test_scanner() -> Scanner {
+        let addrs = vec!["127.0.0.1".parse::<IpAddr>().unwrap()];
+        let strategy = PortStrategy::pick(&Some(PortRanges(vec![(1, 1)])), None, ScanOrder::Serial);
+        Scanner::new(
+            &addrs,
+            1,
+            Duration::from_millis(100),
+            1,
+            false,
+            strategy,
+            false,
+            Vec::new(),
+            false,
+        )
+    }
+
+    #[test]
+    fn port_exclusions_preserve_order_duplicates_and_boundaries() {
+        let inputs = [
+            Vec::new(),
+            vec![65535, 0, 80, 443, 80, 65535, 1],
+            (0..=65535).collect(),
+            PortStrategy::pick(&Some(PortRanges(vec![(0, 1023)])), None, ScanOrder::Random).order(),
+        ];
+        let exclusions = [
+            Vec::new(),
+            vec![0],
+            vec![0, 65535, 0, 443],
+            (0..1024).collect(),
+            (0..=65535).collect(),
+        ];
+
+        for ports in inputs {
+            for excluded in &exclusions {
+                let excluded_set: HashSet<_> = excluded.iter().copied().collect();
+                let expected: Vec<u16> = ports
+                    .iter()
+                    .filter(|&port| !excluded_set.contains(port))
+                    .copied()
+                    .collect();
+                assert_eq!(filter_excluded_ports(ports.clone(), excluded), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn library_scanner_is_quiet_by_default() {
+        let scanner = test_scanner();
+
+        assert!(!scanner.print_open_ports);
+    }
+
+    #[test]
+    fn cli_can_enable_open_port_output() {
+        let scanner = test_scanner().with_open_port_output();
+
+        assert!(scanner.print_open_ports);
+    }
+
+    #[test]
+    fn closed_ports_are_not_reported_by_default() {
+        assert!(!test_scanner().report_closed);
+    }
+
+    #[test]
+    fn closed_port_reporting_is_opt_in() {
+        assert!(test_scanner().with_closed_ports().report_closed);
+    }
+
+    #[test]
+    fn syn_scan_is_opt_in() {
+        assert!(!test_scanner().syn);
+        assert!(test_scanner().with_syn_scan().syn);
+    }
+
+    #[test]
+    fn adaptive_timing_is_opt_in() {
+        assert!(!test_scanner().adaptive);
+        assert!(test_scanner().with_adaptive_timing().adaptive);
+    }
+
+    #[test]
+    fn no_interval_by_default() {
+        assert!(test_scanner().interval.is_zero());
+    }
+
+    #[test]
+    fn with_interval_sets_the_delay_between_ports() {
+        let scanner = test_scanner().with_interval(Duration::from_millis(250));
+
+        assert_eq!(scanner.interval, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn stop_after_counts_open_ports_only() {
+        let socket = SocketAddr::from(([127, 0, 0, 1], 80));
+        let mut results = ScanResults::new(NonZeroUsize::new(2), None, ScanErrors::new(false, 0));
+        let mut record = |result| results.record(socket.ip(), result);
+
+        assert!(!record(Ok(PortStatus::Open(socket))));
+        assert!(!record(Ok(PortStatus::Closed(socket))));
+        assert!(!record(Err(timed_out())));
+        assert!(record(Ok(PortStatus::Open(socket))));
+    }
+
+    #[test]
+    fn cancel_flag_stops_connect_scan_early() {
+        let addrs: Vec<IpAddr> = (1..=64)
+            .map(|last| IpAddr::from([192, 0, 2, last]))
+            .collect();
+        let strategy = PortStrategy::pick(
+            &Some(PortRanges(vec![(1, 200)])),
+            None,
+            ScanOrder::Serial,
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scanner = Scanner::new(
+            &addrs,
+            32,
+            Duration::from_secs(5),
+            1,
+            true,
+            strategy,
+            false,
+            Vec::new(),
+            false,
+        )
+        .with_cancel_flag(Arc::clone(&cancel));
+
+        let flag = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::Relaxed);
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let started = std::time::Instant::now();
+        runtime.block_on(scanner.run_with_status());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancel flag did not stop scan promptly"
+        );
+    }
+
+    #[test]
+    fn scans_do_not_stop_early_by_default() {
+        let socket = SocketAddr::from(([127, 0, 0, 1], 80));
+
+        assert_eq!(test_scanner().stop_after, None);
+        let mut results = ScanResults::new(None, None, ScanErrors::new(false, 0));
+        for _ in 0..10 {
+            assert!(!results.record(socket.ip(), Ok(PortStatus::Open(socket))));
+        }
+    }
+
+    #[test]
+    fn every_scanned_port_is_an_event() {
+        let socket = SocketAddr::from(([127, 0, 0, 1], 80));
+        let ip = socket.ip();
+        let events = std::sync::Mutex::new(Vec::new());
+        let mut on_event = |event| events.lock().unwrap().push(event);
+        let mut results = ScanResults::new(None, None, ScanErrors::new(false, 0));
+        results.on_event = Some(&mut on_event);
+
+        results.start(2);
+        results.record(ip, Ok(PortStatus::Open(socket)));
+        results.record(ip, Err(timed_out()));
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                ScanEvent::Started { ports_per_host: 2 },
+                ScanEvent::Scanned {
+                    ip,
+                    status: Some(PortStatus::Open(socket)),
+                },
+                ScanEvent::Scanned { ip, status: None },
+            ]
+        );
+    }
+
+    /// Embedders may spawn the scan on a multi-threaded runtime, which needs
+    /// `Send` futures. The futures are only created here, never polled, so
+    /// no socket is opened.
+    #[test]
+    fn scan_futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+
+        let scanner = test_scanner();
+        assert_send(&scanner.run());
+        assert_send(&scanner.run_with_status());
+        assert_send(&scanner.run_with_hosts(&mut |_| {}));
+        assert_send(&test_scanner().with_adaptive_timing().run());
+        assert_send(&scanner.run_with_events(&mut |_| {}));
+    }
+
+    /// Drives a scan on the same kind of runtime the CLI builds. Every port
+    /// is excluded, so the scan has no socket to open and returns at once.
+    #[test]
+    fn scan_without_sockets_completes_on_a_current_thread_runtime() {
+        let addrs = vec!["127.0.0.1".parse::<IpAddr>().unwrap()];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        for interval in [Duration::ZERO, Duration::from_millis(10)] {
+            let scanner = Scanner::new(
+                &addrs,
+                10,
+                Duration::from_millis(100),
+                1,
+                true,
+                PortStrategy::Manual(vec![1, 2]),
+                true,
+                vec![1, 2],
+                false,
+            )
+            .with_interval(interval);
+
+            assert!(runtime.block_on(scanner.run_with_status()).is_empty());
+        }
+    }
+
+    #[test]
+    fn timeouts_are_reported_as_timed_out_errors() {
+        let error = timed_out();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "future timed out");
+    }
+
+    /// Regression test for https://github.com/bee-san/RustScan/issues/933:
+    /// the SNMP public-walk probe must be the exact 33-byte BER packet, with
+    /// the literal `public` community string intact. The old hexdigits-only
+    /// decoding mangled it into a 28-byte probe that agents never answered.
+    #[test]
+    fn udp_snmp_probe_bytes_match_nmap() {
+        let payload = get_parsed_data()
+            .iter()
+            .find(|(ports, _)| ports.contains(&161))
+            .map(|(_, payload)| payload)
+            .expect("no UDP payload registered for port 161");
+        let expected: Vec<u8> = vec![
+            0x30, 0x1f, 0x02, 0x01, 0x00, 0x04, 0x06, b'p', b'u', b'b', b'l', b'i', b'c', 0xa1,
+            0x12, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x30, 0x07, 0x30, 0x05,
+            0x06, 0x01, 0x00, 0x05, 0x00,
+        ];
+        assert_eq!(*payload, expected);
+    }
+
+    /// The SSDP probe mixes `\xNN` escapes, `\"` escapes and literal text
+    /// across two quoted segments: segments must decode and concatenate
+    /// with no separators.
+    #[test]
+    fn udp_ssdp_probe_decodes_escapes_and_literal_text() {
+        let payload = get_parsed_data()
+            .iter()
+            .find(|(ports, _)| ports.contains(&1900))
+            .map(|(_, payload)| payload)
+            .expect("no UDP payload registered for port 1900");
+        let expected =
+            b"M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: \"ssdp:discover\"\r\nMX: 5\r\nST: ssdp:all\r\n\r\n"
+                .to_vec();
+        assert_eq!(*payload, expected);
+    }
+}

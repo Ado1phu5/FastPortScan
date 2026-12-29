@@ -1,0 +1,42 @@
+# FastPortScan (FPS) slim runtime image (~121MB): binary + nmap + ca-certificates.
+# 固定 digest 直接使用本地已拉取的 rust:1-bookworm，避免部分镜像源按 tag 查询失败
+FROM rust@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
+WORKDIR /build
+
+# 国内构建默认使用 rsproxy 加速 crates.io；海外构建可传 --build-arg USE_RSPROXY=0
+ARG USE_RSPROXY=1
+RUN if [ "$USE_RSPROXY" = "1" ]; then \
+      printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > "$CARGO_HOME/config.toml"; \
+    fi
+
+COPY Cargo.toml Cargo.lock build.rs nmap-payloads ./
+COPY benches ./benches
+COPY tests ./tests
+COPY examples ./examples
+COPY src ./src
+
+RUN cargo build --release --locked --features gui --bin rustscan-gui
+
+FROM debian:12-slim
+ARG APT_MIRROR=
+RUN set -eux; \
+    if [ -n "$APT_MIRROR" ]; then \
+      if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i "s|deb.debian.org|$APT_MIRROR|g" /etc/apt/sources.list.d/debian.sources; \
+      else \
+        sed -i "s|deb.debian.org|$APT_MIRROR|g" /etc/apt/sources.list; \
+      fi; \
+    fi; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates nmap; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/target/release/rustscan-gui /usr/local/bin/rustscan-gui
+
+EXPOSE 6026
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/6026 && printf 'GET /api/meta HTTP/1.0\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200'"]
+
+ENTRYPOINT ["/usr/local/bin/rustscan-gui"]
+CMD ["--host", "0.0.0.0", "--port", "6026", "--no-open"]
