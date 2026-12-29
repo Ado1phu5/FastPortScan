@@ -14,7 +14,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust stable with clippy
-        run: rustup update stable --component clippy && rustup default stable
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
       - name: Install nmap (script runner tests)
         run: sudo apt-get update && sudo apt-get install -y nmap
       - name: Test (with GUI)
