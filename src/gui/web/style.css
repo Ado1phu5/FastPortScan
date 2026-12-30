@@ -1611,3 +1611,21 @@ input[type="password"] {
   #update-btn { padding: 0 7px; }
   #update-btn #update-label { display: none; }
 }
+
+/* IPv6 / IP family mode */
+.family-scan-grid { align-items: start; }
+.ipv6-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.chip-xs { font-size: 11px; padding: 3px 9px; }
+.family-target-error {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.family-target-error span { flex: 1 1 180px; }

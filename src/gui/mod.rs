@@ -12,6 +12,7 @@ pub mod update;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -69,13 +70,117 @@ pub struct ScanRequest {
     pub nse: Option<String>,
     pub nse_args: Option<String>,
     pub nse_path: Option<String>,
+    /// IP protocol family: `"ipv4"` (default) or `"ipv6"`.
+    pub ip_family: Option<String>,
+}
+
+/// Smallest accepted IPv6 CIDR prefix length (2^(128-112) = 65,536 addresses).
+/// IPv6 blocks like `/64` are far too large to expand into individual hosts.
+pub const MIN_IPV6_CIDR_PREFIX: u8 = 112;
+
+/// Cleans one target token: trims whitespace and accepts `[::1]`, `[v6]:port`
+/// or URL forms like `http://[2001:db8::1]:8080/path`.
+pub fn clean_target_token(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(idx) = s.find("://") {
+        s = &s[idx + 3..];
+        s = s.split(['/', '?', '#']).next().unwrap_or(s);
+        if let Some(rest) = s.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                return rest[..end].to_owned();
+            }
+        }
+        if s.matches(':').count() == 1 {
+            return s.split(':').next().unwrap_or(s).to_owned();
+        }
+        return s.to_owned();
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let inner = &rest[..end];
+            let tail = &rest[end + 1..];
+            if let Some(cidr) = tail.strip_prefix('/') {
+                return format!("{inner}/{cidr}");
+            }
+            return inner.to_owned();
+        }
+    }
+    s.to_owned()
 }
 
 impl ScanRequest {
-    /// Splits the targets textarea into the addresses the CLI would receive.
+    /// Normalized address-family selector: `"ipv6"` or `"ipv4"` (default).
+    pub fn family_label(&self) -> &str {
+        match self.ip_family.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("ipv6") || v == "6" => "ipv6",
+            _ => "ipv4",
+        }
+    }
+
+    /// True when IPv6 scan mode is selected.
+    pub fn is_ipv6(&self) -> bool {
+        self.family_label() == "ipv6"
+    }
+
+    /// Splits and normalizes the targets textarea into target strings.
     pub fn targets(&self) -> Vec<String> {
         split_list(&self.targets)
+            .into_iter()
+            .map(|t| clean_target_token(&t))
+            .filter(|t| !t.is_empty())
+            .collect()
     }
+}
+
+/// Validates address family consistency between `ip_family` and explicit
+/// IP / CIDR targets (hostnames and files are filtered after resolution).
+pub fn validate_targets_for_family(request: &ScanRequest) -> Result<(), String> {
+    use cidr_utils::cidr::IpInet;
+    use std::net::IpAddr;
+
+    if let Some(raw) = request.ip_family.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "ipv4" | "ipv6" | "4" | "6") {
+            return Err(format!("未知 IP 协议模式 ip_family={raw:?}，应为 ipv4 或 ipv6"));
+        }
+    }
+
+    let want_v6 = request.is_ipv6();
+    for token in request.targets() {
+        // Local target-list files are expanded later; their contents are filtered by family.
+        if std::path::Path::new(&token).is_file() {
+            continue;
+        }
+        if let Ok(ip) = IpAddr::from_str(&token) {
+            if want_v6 && ip.is_ipv4() {
+                return Err(format!(
+                    "IPv6 模式下包含 IPv4 目标 {token}，请移除该目标或切换回 IPv4 模式"
+                ));
+            }
+            if !want_v6 && ip.is_ipv6() {
+                return Err(format!(
+                    "检测到 IPv6 目标 {token}，当前为 IPv4 模式，请切换到 IPv6 模式后扫描"
+                ));
+            }
+        } else if let Ok(net) = IpInet::from_str(&token) {
+            if want_v6 && net.is_ipv4() {
+                return Err(format!(
+                    "IPv6 模式下包含 IPv4 网段 {token}，请移除该网段或切换回 IPv4 模式"
+                ));
+            }
+            if !want_v6 && net.is_ipv6() {
+                return Err(format!(
+                    "检测到 IPv6 网段 {token}，当前为 IPv4 模式，请切换到 IPv6 模式后扫描"
+                ));
+            }
+            if net.is_ipv6() && net.network_length() < MIN_IPV6_CIDR_PREFIX {
+                return Err(format!(
+                    "IPv6 网段 {token} 包含地址过多（IPv6 网段限 /{MIN_IPV6_CIDR_PREFIX}～/128，避免 /64 等大网段无法展开），请缩小网段或直接指定 IPv6 地址"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The default timeout for `POST /api/proxy/test`.
@@ -136,6 +241,7 @@ pub fn build_opts(request: &ScanRequest) -> Result<Opts, String> {
     if addresses.is_empty() {
         return Err("no targets: enter at least one IP, CIDR or hostname".to_owned());
     }
+    validate_targets_for_family(request)?;
 
     let ports = match request.ports.as_deref() {
         Some(text) if !text.trim().is_empty() => Some(input::parse_ports(text)?),
@@ -210,6 +316,13 @@ pub fn build_opts(request: &ScanRequest) -> Result<Opts, String> {
         .exclude_addresses
         .as_deref()
         .map(split_list)
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|t| clean_target_token(&t))
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        })
         .filter(|items| !items.is_empty());
     let proxy = match request.proxy.as_deref() {
         Some(text) if !text.trim().is_empty() => Some(text.trim().parse::<ProxyUrl>()?),
@@ -1842,6 +1955,7 @@ mod tests {
             ulimit: Some(5_000),
             scan_order: Some("random".to_owned()),
             scan_type: Some("syn".to_owned()),
+            ip_family: None,
             udp: Some(true),
             udp_ports: Some("53,161".to_owned()),
             top: Some(true),
@@ -2428,5 +2542,105 @@ mod tests {
         assert!(manager.get(&first_id).is_some());
         assert!(manager.get(&second_id).is_some());
         assert!(manager.get("missing").is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod ipv6_mode_tests {
+    use super::*;
+
+    #[test]
+    fn default_family_is_ipv4_and_legacy_json_deserializes() {
+        let legacy = r#"{"targets":"127.0.0.1","ports":"80"}"#;
+        let req: ScanRequest = serde_json::from_str(legacy).unwrap();
+        assert!(!req.is_ipv6());
+        assert_eq!(req.family_label(), "ipv4");
+        let opts = build_opts(&req).unwrap();
+        assert_eq!(opts.addresses, vec!["127.0.0.1".to_owned()]);
+    }
+
+    #[test]
+    fn ipv6_literals_brackets_urls_and_small_cidrs_accepted() {
+        let req = ScanRequest {
+            targets: "::1, [2001:db8::1], https://[2001:db8::5]:8443/x, 2001:db8::/120".to_owned(),
+            ports: Some("80,443".to_owned()),
+            ip_family: Some("ipv6".to_owned()),
+            ..ScanRequest::default()
+        };
+        let opts = build_opts(&req).unwrap();
+        assert_eq!(
+            opts.addresses,
+            vec!["::1", "2001:db8::1", "2001:db8::5", "2001:db8::/120"]
+        );
+        let cmd = command_line(&req);
+        assert!(cmd.contains("-a ::1,2001:db8::1,2001:db8::5,2001:db8::/120"), "cmd={}", cmd);
+        assert_eq!(default_title(&req), "::1 等4个 · 80,443");
+    }
+
+    #[test]
+    fn family_mismatch_and_huge_ipv6_cidr_rejected_with_clear_errors() {
+        // IPv6 mode + IPv4 literal
+        let r1 = ScanRequest {
+            targets: "2001:db8::1, 192.168.1.10".to_owned(),
+            ip_family: Some("ipv6".to_owned()),
+            ..ScanRequest::default()
+        };
+        let e1 = build_opts(&r1).unwrap_err();
+        assert!(e1.contains("192.168.1.10") && e1.contains("IPv4"), "err={}", e1);
+
+        // Default IPv4 mode + IPv6 literal -> prompt to switch to IPv6
+        let r2 = ScanRequest {
+            targets: "2001:db8::1".to_owned(),
+            ip_family: None,
+            ..ScanRequest::default()
+        };
+        let e2 = build_opts(&r2).unwrap_err();
+        assert!(e2.contains("IPv6") && e2.contains("IPv6 模式"), "err={}", e2);
+
+        // IPv6 CIDR smaller than /112 rejected
+        let r3 = ScanRequest {
+            targets: "2001:db8::/64".to_owned(),
+            ip_family: Some("ipv6".to_owned()),
+            ..ScanRequest::default()
+        };
+        let e3 = build_opts(&r3).unwrap_err();
+        assert!(e3.contains("/112"), "err={}", e3);
+
+        // IPv4 CIDR in IPv6 mode rejected
+        let r4 = ScanRequest {
+            targets: "10.0.0.0/24".to_owned(),
+            ip_family: Some("ipv6".to_owned()),
+            ..ScanRequest::default()
+        };
+        assert!(build_opts(&r4).is_err());
+
+        // Invalid ip_family string rejected
+        let r5 = ScanRequest {
+            targets: "::1".to_owned(),
+            ip_family: Some("bogus".to_owned()),
+            ..ScanRequest::default()
+        };
+        assert!(build_opts(&r5).is_err());
+
+        // /112 boundary accepted, /128 accepted
+        let r6 = ScanRequest {
+            targets: "2001:db8::/112, ::1/128".to_owned(),
+            ip_family: Some("ipv6".to_owned()),
+            ..ScanRequest::default()
+        };
+        assert!(build_opts(&r6).is_ok());
+    }
+
+    #[test]
+    fn exclude_addresses_brackets_cleaned() {
+        let req = ScanRequest {
+            targets: "::1, ::2".to_owned(),
+            exclude_addresses: Some("[::2]".to_owned()),
+            ip_family: Some("ipv6".to_owned()),
+            ..ScanRequest::default()
+        };
+        let opts = build_opts(&req).unwrap();
+        assert_eq!(opts.exclude_addresses, Some(vec!["::2".to_owned()]));
     }
 }

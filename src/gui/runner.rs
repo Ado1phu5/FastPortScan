@@ -88,7 +88,11 @@ fn run(
         guard.add_event("info", "开始解析扫描目标…");
     }
 
-    let targets = parse_targets(opts);
+    let family_v6 = lock(scan).params.is_ipv6();
+    let mut targets = parse_targets(opts);
+    // Filter resolved addresses by requested family so dual-stack hostnames
+    // scan only their AAAA records in IPv6 mode and A records in IPv4 mode.
+    targets.ips.retain(|ip| ip.is_ipv6() == family_v6);
     let hostnames: HashMap<IpAddr, String> = targets.hostnames.clone();
     let ips = targets.ips.clone();
     let stop = {
@@ -114,11 +118,21 @@ fn run(
             guard.add_event("warning", message.clone());
         }
         guard.add_event("info", format!("解析到 {} 个目标地址", ips.len()));
+        if family_v6 && std::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+            let msg = "当前运行环境未检测到可用的 IPv6 回环协议栈，IPv6 扫描可能失败（请确认宿主机与容器已启用 IPv6）".to_owned();
+            guard.warnings.push(msg.clone());
+            guard.add_event("warning", msg);
+        }
         if ips.is_empty() {
+            let msg = if family_v6 {
+                "未解析到任何 IPv6 地址：若目标为域名，请确认存在 AAAA 记录；或检查目标与 IP 协议模式是否匹配。".to_owned()
+            } else {
+                "未解析到任何 IPv4 地址：若目标为域名，请确认存在 A 记录；或检查目标与 IP 协议模式是否匹配。".to_owned()
+            };
             guard.status = ScanStatus::Failed;
             guard.phase = ScanPhase::Done;
-            guard.error = Some("No IPs could be resolved, aborting scan.".to_owned());
-            guard.add_event("error", "No IPs could be resolved, aborting scan.");
+            guard.error = Some(msg.clone());
+            guard.add_event("error", msg);
             guard.finished_at = Some(now_ms());
             return;
         }
@@ -429,7 +443,7 @@ fn record_port(
     if inserted {
         guard.open_ports_total += 1;
         guard.touch_host(index);
-        guard.add_event("port", format!("{}:{}/{} open", ip, found.port, protocol));
+        guard.add_event("port", format!("{}/{} open", std::net::SocketAddr::new(ip, found.port), protocol));
     }
 }
 

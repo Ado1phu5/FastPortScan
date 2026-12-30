@@ -176,22 +176,43 @@ fn parse_address_with_resolver<'a>(
     address: &str,
     resolver: &impl Fn() -> &'a Resolver,
 ) -> Vec<IpAddr> {
-    if let Ok(addr) = IpAddr::from_str(address) {
+    let trimmed = address.trim();
+    // Accept bracketed IPv6 literals and CIDRs such as `[::1]` or `[2001:db8::]/120`.
+    let bare_storage;
+    let bare = if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            bare_storage = format!("{}{}", &rest[..end], &rest[end + 1..]);
+            bare_storage.as_str()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if let Ok(addr) = IpAddr::from_str(bare) {
         // `address` is an IP string
         vec![addr]
-    } else if let Ok(net_addr) = IpInet::from_str(address) {
+    } else if let Ok(net_addr) = IpInet::from_str(bare) {
         // `address` is a CIDR string
         if cidr_size(&net_addr) > MAX_CIDR_ADDRESSES {
             return Vec::new();
         }
         net_addr.network().into_iter().addresses().collect()
     } else {
-        // `address` is a hostname or DNS name
-        // attempt default DNS lookup
-        match format!("{address}:80").to_socket_addrs() {
-            Ok(mut iter) => vec![iter.next().unwrap().ip()],
+        // `address` is a hostname or DNS name: collect every resolved A and AAAA
+        // address (deduplicated downstream in `parse_targets_with_resolver`), so
+        // dual-stack hostnames work regardless of which family comes first.
+        match (trimmed, 80).to_socket_addrs() {
+            Ok(iter) => {
+                let ips: Vec<IpAddr> = iter.map(|socket| socket.ip()).collect();
+                if ips.is_empty() {
+                    resolve_ips_from_host(trimmed, resolver)
+                } else {
+                    ips
+                }
+            }
             // default lookup didn't work, so try again with the dedicated resolver
-            Err(_) => resolve_ips_from_host(address, resolver),
+            Err(_) => resolve_ips_from_host(trimmed, resolver),
         }
     }
 }
@@ -688,5 +709,48 @@ mod tests {
                 Ipv4Addr::new(10, 0, 0, 7),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    #[test]
+    fn bracketed_ipv6_literal_is_parsed() {
+        let resolver = Resolver::default().unwrap();
+        let ips = parse_address("[::1]", &resolver);
+        assert_eq!(ips, vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+        let ips2 = parse_address("[2001:db8::5]", &resolver);
+        assert_eq!(ips2, vec![IpAddr::V6("2001:db8::5".parse().unwrap())]);
+    }
+
+    #[test]
+    fn ipv6_cidr_expands_network_addresses_and_respects_cap() {
+        let resolver = Resolver::default().unwrap();
+        let ips = parse_address("2001:db8::5/126", &resolver);
+        let expected: Vec<IpAddr> = ["2001:db8::4", "2001:db8::5", "2001:db8::6", "2001:db8::7"]
+            .iter()
+            .map(|s| s.parse::<IpAddr>().unwrap())
+            .collect();
+        assert_eq!(ips, expected);
+        assert!(parse_address("[2001:db8::1]/128", &resolver).len() == 1);
+        // /64 is 2^64 addresses and must be refused before allocation.
+        assert!(parse_address("2001:db8::/64", &resolver).is_empty());
+    }
+
+    #[test]
+    fn ipv6_exclusions_filter_ipv6_hosts() {
+        let mut opts = Opts {
+            addresses: vec!["2001:db8::1".to_owned(), "2001:db8::2".to_owned(), "127.0.0.1".to_owned()],
+            exclude_addresses: Some(vec!["2001:db8::2".to_owned()]),
+            ..Opts::default()
+        };
+        opts.exclude_addresses = Some(vec!["2001:db8::2".to_owned()]);
+        let targets = parse_targets(&opts);
+        assert!(targets.ips.contains(&"2001:db8::1".parse().unwrap()));
+        assert!(targets.ips.contains(&"127.0.0.1".parse().unwrap()));
+        assert!(!targets.ips.contains(&"2001:db8::2".parse().unwrap()));
     }
 }

@@ -403,6 +403,7 @@ function collectRequest() {
     ulimit: intOrNull('ulimit'),
     scan_order: radioValue('scan_order', 'serial'),
     scan_type: radioValue('scan_type', 'connect'),
+    ip_family: radioValue('ip_family', 'ipv4'),
     udp: bool('udp'),
     udp_ports: bool('udp') ? (text('udp-ports').trim() || null) : null,
     top: false,
@@ -446,7 +447,68 @@ function syncSubPanels() {
   $('scripts-fields').hidden = scriptsMode === 'none';
   $('scripts-off-hint').hidden = scriptsMode !== 'none';
   $('custom-speed-fields').hidden = !bool('custom-speed');
+  syncIpFamilyUi();
   updateFormSummaries();
+}
+
+const DEFAULT_TARGETS_PLACEHOLDER = 'IP、CIDR 或主机名，逗号或换行分隔\n例如：192.168.1.0/24, 10.0.0.8';
+const IPV6_TARGETS_PLACEHOLDER = 'IPv6 地址、CIDR（/112～/128）或域名，逗号或换行分隔\n例如：::1, 2001:db8::1, [2001:db8::2], 2001:db8::/120';
+const DEFAULT_TARGETS_HINT = '支持直接拖拽 .txt / .csv 目标文件到文本框';
+const IPV6_TARGETS_HINT = 'IPv6 模式：支持裸写或 [方括号] 地址；可用下方按钮一键填入本机回环 ::1 自测。';
+
+function targetLooksIpv6(token) {
+  const t = String(token || '').trim();
+  if (!t) return false;
+  const inner = t.startsWith('[') ? t.slice(1, t.indexOf(']') > 0 ? t.indexOf(']') : undefined) : t.split('/')[0];
+  return inner.includes(':');
+}
+
+function targetLooksIpv4(token) {
+  const t = String(token || '').trim();
+  if (!t || t.includes(':')) return false;
+  const base = t.split('/')[0];
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(base);
+}
+
+function syncFamilyMismatchBar() {
+  const box = $('target-family-error');
+  const v6 = radioValue('ip_family', 'ipv4') === 'ipv6';
+  const tokens = splitTargets(text('targets'));
+  const otherFamilyTokens = tokens.filter((t) => (v6 ? targetLooksIpv4(t) : targetLooksIpv6(t)));
+  if (otherFamilyTokens.length) {
+    $('target-family-error-text').textContent = v6
+      ? '包含 IPv4 目标（如 ' + otherFamilyTokens[0] + '），IPv6 模式仅扫描 IPv6 目标'
+      : '检测到 IPv6 目标（如 ' + otherFamilyTokens[0] + '），当前为 IPv4 模式';
+    const btn = $('target-family-switch-btn');
+    btn.hidden = false;
+    btn.textContent = v6 ? '切换为 IPv4' : '切换为 IPv6';
+    btn.dataset.switchTo = v6 ? 'ipv4' : 'ipv6';
+    box.hidden = false;
+  } else {
+    box.hidden = true;
+  }
+}
+
+function showTargetFamilyError(message, switchTo) {
+  $('target-family-error-text').textContent = message;
+  const btn = $('target-family-switch-btn');
+  if (switchTo) {
+    btn.hidden = false;
+    btn.textContent = switchTo === 'ipv6' ? '切换为 IPv6 并继续' : '切换为 IPv4 并继续';
+    btn.dataset.switchTo = switchTo;
+  } else {
+    btn.hidden = true;
+  }
+  $('target-family-error').hidden = false;
+}
+
+function syncIpFamilyUi() {
+  const v6 = radioValue('ip_family', 'ipv4') === 'ipv6';
+  $('targets').placeholder = v6 ? IPV6_TARGETS_PLACEHOLDER : DEFAULT_TARGETS_PLACEHOLDER;
+  $('targets-hint').textContent = v6 ? IPV6_TARGETS_HINT : DEFAULT_TARGETS_HINT;
+  $('ipv6-tools').hidden = !v6;
+  $('ipv6-unavailable-hint').hidden = !(v6 && state.meta && state.meta.ipv6_available === false);
+  syncFamilyMismatchBar();
 }
 
 function revealFormControl(el) {
@@ -477,6 +539,8 @@ function fillFormFromDetail(detail) {
   $('adaptive').checked = !!params.adaptive;
   setRadio('scan_order', params.scan_order || 'serial');
   setRadio('scan_type', params.scan_type || 'connect');
+  setRadio('ip_family', params.ip_family === 'ipv6' ? 'ipv6' : 'ipv4');
+  syncIpFamilyUi();
   const scriptsVal = ['none', 'default', 'custom'].includes(params.scripts) ? params.scripts : 'none';
   $('scripts').value = scriptsVal;
   setVal('scripts-config', params.scripts_config);
@@ -595,6 +659,18 @@ async function startScan() {
     revealFormControl($('udp-ports'));
     return;
   }
+  const wantV6 = request.ip_family === 'ipv6';
+  const mismatched = splitTargets(request.targets).filter((t) => (wantV6 ? targetLooksIpv4(t) : targetLooksIpv6(t)));
+  if (mismatched.length) {
+    const msg = wantV6
+      ? '目标「' + mismatched[0] + '」是 IPv4 地址，当前为 IPv6 模式'
+      : '目标「' + mismatched[0] + '」是 IPv6 地址，当前为 IPv4 模式';
+    showTargetFamilyError(msg, wantV6 ? 'ipv4' : 'ipv6');
+    toast(msg, 'error');
+    $('targets').focus();
+    return;
+  }
+  $('target-family-error').hidden = true;
   if (request.proxy && !/^socks5:\/\//i.test(request.proxy)) {
     toast('代理地址必须以 socks5:// 开头。', 'error');
     if (window.innerWidth < 900) setMobileTab('scan');
@@ -625,7 +701,12 @@ async function startScan() {
       setFormCollapsed(true);
     }
   } catch (err) {
-    toast(err.message || '创建扫描失败', 'error');
+    const msg = err.message || '创建扫描失败';
+    if (msg.includes('IPv4') || msg.includes('IPv6')) {
+      const switchTo = msg.includes('切换到 IPv6') ? 'ipv6' : (msg.includes('切换回 IPv4') ? 'ipv4' : null);
+      showTargetFamilyError(msg, switchTo);
+    }
+    toast(msg, 'error');
   } finally {
     state.submitting = false;
     $('scan-button').disabled = false;
@@ -640,7 +721,34 @@ function setupForm() {
     if (text('task-title').trim()) clearTitleError();
   });
 
-  $('targets').addEventListener('input', syncAutoTitle);
+  $('targets').addEventListener('input', () => {
+    syncAutoTitle();
+    syncFamilyMismatchBar();
+  });
+  document.querySelectorAll('input[name="ip_family"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      syncIpFamilyUi();
+      syncAutoTitle();
+    });
+  });
+  $('fill-ipv6-loopback').addEventListener('click', () => {
+    setRadio('ip_family', 'ipv6');
+    const current = text('targets').trim();
+    if (!current || targetLooksIpv4(current)) {
+      $('targets').value = '::1';
+    } else if (!splitTargets(current).some((t) => t.replace(/[\[\]]/g, '') === '::1')) {
+      $('targets').value = current.replace(/[,\s]+$/, '') + ', ::1';
+    }
+    syncIpFamilyUi();
+    syncAutoTitle();
+  });
+  $('target-family-switch-btn').addEventListener('click', () => {
+    const targetFamily = $('target-family-switch-btn').dataset.switchTo || 'ipv6';
+    setRadio('ip_family', targetFamily);
+    $('target-family-error').hidden = true;
+    syncIpFamilyUi();
+    syncAutoTitle();
+  });
   $('ports').addEventListener('input', syncAutoTitle);
 
   document.querySelectorAll('[data-ports]').forEach((chip) => {
@@ -734,6 +842,7 @@ async function loadMeta() {
     badge.textContent = 'SYN 不可用';
     badge.title = '当前环境缺少 root / CAP_NET_RAW 权限，SYN 不可用，建议使用 TCP Connect';
     $('syn-hint').hidden = synOk;
+    syncIpFamilyUi();
 
     const d = meta.defaults || {};
     if (d.batch_size != null) $('batch-size').value = d.batch_size;

@@ -226,6 +226,15 @@
                     placeholder="IP、CIDR 或主机名，逗号或换行分隔&#10;例如：192.168.1.0/24, 10.0.0.8"></textarea>
                   <input type="file" id="target-file" accept=".txt,.csv,.list,text/plain" hidden>
                   <p class="hint" id="targets-hint">支持直接拖拽 .txt / .csv 目标文件到文本框</p>
+                  <div class="ipv6-tools" id="ipv6-tools" hidden>
+                    <button type="button" class="chip-btn chip-xs" id="fill-ipv6-loopback">填入 ::1 自测</button>
+                    <span class="hint">IPv6 CIDR 限 /112～/128；域名仅解析 AAAA 记录</span>
+                  </div>
+                  <p class="hint warn-text" id="ipv6-unavailable-hint" hidden>当前运行环境未检测到可用的 IPv6 协议栈，扫描 IPv6 地址可能失败。</p>
+                  <div class="field-error family-target-error" id="target-family-error" hidden>
+                    <span id="target-family-error-text"></span>
+                    <button type="button" class="link-btn" id="target-family-switch-btn">切换</button>
+                  </div>
                 </div>
 
                 <div class="field">
@@ -239,14 +248,23 @@
                   </div>
                 </div>
 
-                <fieldset class="segmented-field">
-                  <legend>扫描类型</legend>
-                  <div class="segmented">
-                    <label><input type="radio" name="scan_type" value="connect" checked><span>TCP Connect</span></label>
-                    <label><input type="radio" name="scan_type" value="syn"><span>TCP SYN</span></label>
-                  </div>
-                  <p class="hint warn-text" id="syn-hint" hidden>当前环境不支持 SYN 扫描（需 root / CAP_NET_RAW），建议选择 TCP Connect。</p>
-                </fieldset>
+                <div class="grid-2 family-scan-grid">
+                  <fieldset class="segmented-field">
+                    <legend>IP 协议模式</legend>
+                    <div class="segmented">
+                      <label><input type="radio" name="ip_family" value="ipv4" checked><span>IPv4</span></label>
+                      <label><input type="radio" name="ip_family" value="ipv6"><span>IPv6</span></label>
+                    </div>
+                  </fieldset>
+                  <fieldset class="segmented-field">
+                    <legend>扫描类型</legend>
+                    <div class="segmented">
+                      <label><input type="radio" name="scan_type" value="connect" checked><span>TCP Connect</span></label>
+                      <label><input type="radio" name="scan_type" value="syn"><span>TCP SYN</span></label>
+                    </div>
+                  </fieldset>
+                </div>
+                <p class="hint warn-text" id="syn-hint" hidden>当前环境不支持 SYN 扫描（需 root / CAP_NET_RAW），建议选择 TCP Connect。</p>
               </div>
             </details>
 

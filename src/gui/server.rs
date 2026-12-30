@@ -44,6 +44,7 @@ pub struct Meta {
     pub version: String,
     pub platform: String,
     pub syn_available: bool,
+    pub ipv6_available: bool,
     pub config_path: String,
     pub scripts_dir: String,
     pub defaults: Defaults,
@@ -138,6 +139,7 @@ fn make_manager(data_dir: PathBuf, max_concurrent: usize) -> Arc<ScanManager> {
 
 fn make_meta() -> Meta {
     let syn_available = check_syn_scan(&[IpAddr::V4(Ipv4Addr::LOCALHOST)]).is_ok();
+    let ipv6_available = std::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok();
     let config_path = dirs::config_dir()
         .map(|mut path| {
             path.push("rustscan");
@@ -153,6 +155,7 @@ fn make_meta() -> Meta {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         syn_available,
+        ipv6_available,
         config_path,
         scripts_dir,
         defaults: Defaults {

@@ -116,6 +116,18 @@ Linux 默认 `nf_conntrack_tcp_timeout_syn_sent=120s`：高并发扫丢包型目
 完成后请汇报：访问地址（默认 http://127.0.0.1:6026）、所用构建方式（Compose / build-image.py 降级）、容器镜像大小、API 与自检扫描结果。
 ````
 
+## IPv6 扫描模式
+
+在「目标与端口」中将 **IP 协议模式** 切到 **IPv6**（默认 `IPv4`，不影响旧记录）即可扫描 IPv6 目标。
+
+![IPv6 扫描结果](pictures/fps-ipv6.png)
+
+- **支持的目标写法**：裸地址 `2001:db8::1`、带方括号 `[2001:db8::1]`、URL 形式 `http://[2001:db8::1]:8080/`、小网段 `2001:db8::/120` 以及域名（自动只取 `AAAA` 记录，双栈域名不会混入 IPv4 结果）。
+- **CIDR 安全上限**：IPv6 网段限制 `/112`～`/128`（最多 65,536 个地址）。`/64` 有 2^64 个地址无法展开，后端会直接返回 400 明确提示。
+- **协议防呆**：IPv4 模式下粘贴 IPv6 目标（或 IPv6 模式下混入 IPv4 目标）时，表单会即时弹出提示条与「一键切换协议」按钮，服务端同样拦截返回 400，杜绝串扫。
+- **Connect 与 SYN 均可用**：支持原生 IPv6 SYN 半开扫描（需 `NET_RAW`/root，实测在容器内对 `::1` 的 IPv6 SYN 扫描直接成功、无回退）；Nmap 脚本调用会自动带 `-6` 参数（内置模板 `nmap -vvv -p {{port}} -{{ipversion}} {{ip}}`）。
+- **环境前提**：容器内 `::1` 回环默认可用。Docker 默认 bridge 通常只为容器分配 IPv4 地址（`if_inet6` 里只有 `lo`），**若要扫描公网 IPv6 目标，需宿主机本身具备 IPv6 连通性且 Docker 开启 IPv6 bridge**（Linux 公网 VPS 也可临时给 `docker run` 加 `--network host` 使用宿主机 IPv6 栈）。
+
 ## 快速开始（Docker）
 
 ### 方式一：标准 Docker Compose（推荐）
@@ -248,7 +260,7 @@ cargo run --release --locked -- -a 192.168.1.1 -p 22,80,443
 | --- | --- | --- |
 | `GET` | `/api/meta` | 版本、平台、SYN 可用性、默认配置 |
 | `GET` | `/api/runs` | 记录列表，支持 `q`、`port`（开放端口反查）、`status`、`starred`、`limit`、`offset` |
-| `POST` | `/api/scans` | 创建并提交扫描任务 |
+| `POST` | `/api/scans` | 创建并提交扫描任务（支持 `ip_family: "ipv4"` 或 `"ipv6"`） |
 | `GET` | `/api/runs/stats` | 记录总数、星标数、磁盘占用等统计 |
 | `POST` | `/api/runs/cleanup` | 手动清理未星标的终态记录 |
 | `GET` / `PATCH` / `DELETE` | `/api/runs/{id}` | 查询详情（`?include_closed=true` 含闭合端口）/ 改名或星标 / 删除 |
