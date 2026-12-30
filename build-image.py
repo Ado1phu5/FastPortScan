@@ -36,11 +36,26 @@ def run(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(args, check=check, text=True)
 
 
+def git_short_sha() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=SRC_DIR,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).strip()
+        return out or "local"
+    except (OSError, subprocess.SubprocessError):
+        return "local"
+
+
 def main() -> int:
     if not (SRC_DIR / "Cargo.toml").is_file():
         print(f"error: Cargo.toml not found under {SRC_DIR}", file=sys.stderr)
         return 1
 
+    git_sha = git_short_sha()
     tmp_dir = Path(tempfile.mkdtemp(prefix="rustscan-gui-dist-"))
     try:
         # 1. Compile release binary in an official Rust container.
@@ -51,6 +66,7 @@ def main() -> int:
             "-v", "fps-target-linux:/target",
             "-v", f"{tmp_dir.as_posix()}:/out",
             "-e", "CARGO_TARGET_DIR=/target",
+            "-e", f"FPS_GIT_SHA={git_sha}",
             "-w", "/src",
             RUST_IMAGE,
             "bash", "-c",

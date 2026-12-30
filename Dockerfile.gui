@@ -15,6 +15,11 @@ COPY tests ./tests
 COPY examples ./examples
 COPY src ./src
 
+ARG FPS_GIT_SHA=""
+ARG FPS_BUILD_TIME=""
+ARG FPS_VERSION=""
+ENV FPS_GIT_SHA=${FPS_GIT_SHA} FPS_BUILD_TIME=${FPS_BUILD_TIME} FPS_VERSION=${FPS_VERSION}
+
 RUN cargo build --release --locked --features gui --bin rustscan-gui
 
 FROM debian:12-slim

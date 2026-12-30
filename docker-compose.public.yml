@@ -1,0 +1,92 @@
+name: fastportscan-public
+
+# FastPortScan 公网部署配置（完整独立文件，无需与 docker-compose.yml 合并）
+#
+# 快速开始（明文 HTTP 模式，仅建议在内网穿透/受信链路使用）：
+#   1. cp .env.example .env
+#   2. 编辑 .env，设置至少 10 位的强密码 FPS_PASSWORD
+#   3. docker compose -f docker-compose.public.yml up -d --build
+#   4. 访问 http://<服务器IP>:6026（请确保安全组/防火墙放行 FPS_HOST_PORT 对应端口）
+#
+# 推荐 HTTPS 模式（Caddy 自动签发 Let's Encrypt 证书）：
+#   1. 将域名 A 记录解析到本服务器公网 IP，并在 .env 中设置：
+#        FPS_DOMAIN=scan.example.com
+#        FPS_BIND_IP=127.0.0.1        # 关键：让后端 6026 只监听宿主机回环，公网无法绕过 Caddy 直连明文 HTTP
+#        FPS_COOKIE_SECURE=1          # 关键：HTTPS 下仅通过加密连接发送会话 Cookie
+#   2. 确保云安全组/防火墙放行 80、443 端口（可不再对公网放行 6026）
+#   3. docker compose -f docker-compose.public.yml --profile https up -d --build
+#   4. 访问 https://你的域名（deploy/Caddyfile.example 会被挂载为 Caddy 配置）
+
+services:
+  fps:
+    build:
+      context: .
+      dockerfile: Dockerfile.gui
+      args:
+        USE_RSPROXY: "1"
+    image: fastportscan:local
+    container_name: fps-public
+    restart: unless-stopped
+    init: true
+    entrypoint: ["/usr/local/bin/rustscan-gui"]
+    command: ["--host", "0.0.0.0", "--port", "6026", "--no-open"]
+    ports:
+      # 默认 0.0.0.0 允许公网直连；启用 HTTPS profile 时务必将 .env 中 FPS_BIND_IP 设为 127.0.0.1
+      - "${FPS_BIND_IP:-0.0.0.0}:${FPS_HOST_PORT:-6026}:6026"
+    cap_add:
+      - NET_RAW
+    sysctls:
+      # Keep failed SYN probes from piling up in conntrack (120s -> 15s default)
+      net.netfilter.nf_conntrack_tcp_timeout_syn_sent: "15"
+      net.netfilter.nf_conntrack_tcp_timeout_time_wait: "20"
+      net.ipv4.ip_local_port_range: "1024 65535"
+      net.ipv4.tcp_tw_reuse: "1"
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      RUSTSCAN_DATA_DIR: /data
+      RUSTSCAN_MAX_CONCURRENT: "1"
+      FPS_AUTH: "on"
+      FPS_PASSWORD: "${FPS_PASSWORD:?必须在 .env 或环境变量中设置至少10位的 FPS_PASSWORD}"
+      # 若使用 HTTPS 反代（如本文件的 caddy profile），请在 .env 中设为 FPS_COOKIE_SECURE=1
+      FPS_COOKIE_SECURE: "${FPS_COOKIE_SECURE:-0}"
+      # 可选：在线更新检查 GitHub 时的代理地址，留空则直连
+      FPS_UPDATE_PROXY: "${FPS_UPDATE_PROXY:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      # TCP 端口探测，不受登录认证开启影响
+      test: ["CMD", "bash", "-ec", "echo > /dev/tcp/127.0.0.1/6026"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    profiles: ["https"]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - FPS_DOMAIN=${FPS_DOMAIN:-}
+    volumes:
+      - ./deploy/Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - fps
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}

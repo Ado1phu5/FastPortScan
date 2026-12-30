@@ -64,7 +64,15 @@ const state = {
   diffCache: new Map(),
   diffSeq: 0,
   loadingClosed: false,
-  polling: false
+  polling: false,
+  authLocked: false,
+  authEnabled: false,
+  themeReady: false,
+  inited: false,
+  pwForced: false,
+  updateTimerScheduled: false,
+  updateCmdPlatform: /Windows/i.test(navigator.userAgent || '') ? 'windows' : 'linux',
+  loginSubmitting: false
 };
 
 const runCardNodes = new Map();
@@ -134,8 +142,12 @@ async function api(path, options) {
     body = null;
   }
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/api/auth/')) {
+      handleSessionExpired();
+    }
     const error = new Error((body && body.error) || ('请求失败 (' + response.status + ')'));
     error.status = response.status;
+    error.data = body;
     throw error;
   }
   return body;
@@ -277,6 +289,8 @@ function setupTheme() {
     saved = 'dark';
   }
   applyTheme(saved);
+  if (state.themeReady) return;
+  state.themeReady = true;
   $('theme-toggle').addEventListener('click', () => {
     const next = state.theme === 'dark' ? 'light' : 'dark';
     applyTheme(next);
@@ -2381,7 +2395,7 @@ function setupCleanup() {
 /* ---------- 定时轮询与初始化 ---------- */
 
 async function pollTick() {
-  if (state.polling) return;
+  if (state.authLocked || state.polling) return;
   state.polling = true;
   try {
     const filterKey = currentFilterKey();
@@ -2401,6 +2415,8 @@ async function pollTick() {
 }
 
 async function init() {
+  if (state.inited) return;
+  state.inited = true;
   setupTheme();
   setupLayoutControls();
   setupRecordsPanel();
@@ -2419,6 +2435,7 @@ async function init() {
   }
 
   setInterval(pollTick, 2500);
+  scheduleSilentUpdateCheck();
 }
 
 const SPEED_PRESETS = {
@@ -2554,6 +2571,426 @@ function setupSpeedPresets() {
   }
 }
 
+/* ---------- 登录认证与账号安全 ---------- */
+
+function showLoginOverlay(opts) {
+  const o = opts || {};
+  $('login-subtitle').textContent = o.subtitle || '安全工作台 · 请输入访问密码';
+  const errBox = $('login-error');
+  if (o.error) {
+    errBox.textContent = String(o.error);
+    errBox.hidden = false;
+  } else {
+    errBox.textContent = '';
+    errBox.hidden = true;
+  }
+  $('login-retry').hidden = !o.showRetry;
+  $('login-overlay').hidden = false;
+  document.body.classList.add('login-mode');
+  if (o.focus !== false) {
+    setTimeout(() => { try { $('login-password').focus(); } catch (e) { /* ignore */ } }, 30);
+  }
+}
+
+function hideLoginOverlay() {
+  $('login-overlay').hidden = true;
+  $('login-error').hidden = true;
+  $('login-retry').hidden = true;
+  document.body.classList.remove('login-mode');
+  state.authLocked = false;
+}
+
+function handleSessionExpired() {
+  if (state.authLocked) return;
+  state.authLocked = true;
+  closeStream();
+  closeAccountMenu();
+  state.pwForced = false;
+  // 原生 <dialog> 位于顶层渲染层（top layer），z-index 遮罩无法盖住，需先关闭所有已打开的对话框
+  document.querySelectorAll('dialog[open]').forEach((dlg) => {
+    if (typeof dlg.close === 'function') dlg.close();
+    else dlg.removeAttribute('open');
+  });
+  showLoginOverlay({ subtitle: '会话已过期，请重新登录' });
+}
+
+async function fetchAuthStatus() {
+  state.authLocked = true;
+  try {
+    const res = await fetch('/api/auth/status', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    state.authEnabled = !!data.auth_enabled;
+    $('account-group').hidden = !state.authEnabled;
+    if (!state.authEnabled) closeAccountMenu();
+
+    if (data.auth_enabled && !data.authenticated) {
+      showLoginOverlay({});
+      return;
+    }
+    hideLoginOverlay();
+    await init();
+    if (data.auth_enabled && data.must_change_password) openPasswordDialog(true);
+  } catch (err) {
+    state.authLocked = true;
+    showLoginOverlay({
+      subtitle: '安全工作台 · 请输入访问密码',
+      error: '无法连接后端服务，点击重试',
+      showRetry: true,
+      focus: false
+    });
+  }
+}
+
+async function submitLogin(e) {
+  e.preventDefault();
+  if (state.loginSubmitting) return;
+  const input = $('login-password');
+  const password = input.value;
+  const errBox = $('login-error');
+  if (!password) {
+    errBox.textContent = '请输入访问密码';
+    errBox.hidden = false;
+    input.focus();
+    return;
+  }
+
+  state.loginSubmitting = true;
+  const btn = $('login-submit');
+  btn.disabled = true;
+  btn.textContent = '验证中…';
+  $('login-retry').hidden = true;
+  errBox.hidden = true;
+
+  try {
+    const res = await api('/api/auth/login', {
+      method: 'POST',
+      body: { password }
+    });
+    const mustChange = !!(res && res.must_change_password);
+    input.value = '';
+    const alreadyInited = state.inited;
+    hideLoginOverlay();
+    if (alreadyInited) {
+      location.reload();
+      return;
+    }
+    await init();
+    if (mustChange) openPasswordDialog(true);
+  } catch (err) {
+    let msg = (err && err.message) || '登录失败，请重试';
+    if (err && err.status === 429 && err.data && err.data.retry_after_sec != null) {
+      const sec = Number(err.data.retry_after_sec);
+      if (Number.isFinite(sec) && msg.indexOf(String(sec)) === -1) {
+        msg += '（剩余 ' + Math.max(0, Math.ceil(sec)) + ' 秒）';
+      }
+    }
+    errBox.textContent = msg;
+    errBox.hidden = false;
+    input.value = '';
+    input.focus();
+  } finally {
+    state.loginSubmitting = false;
+    btn.disabled = false;
+    btn.textContent = '登录';
+  }
+}
+
+function closeAccountMenu() {
+  const menu = $('account-menu');
+  if (menu) menu.hidden = true;
+  const btn = $('account-menu-btn');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function openPasswordDialog(forced) {
+  state.pwForced = !!forced;
+  $('pw-title').textContent = forced ? '首次登录请修改初始密码' : '修改密码';
+  $('pw-forced-banner').hidden = !forced;
+  $('pw-close').hidden = !!forced;
+  $('pw-cancel').hidden = !!forced;
+  $('pw-error').hidden = true;
+  $('pw-error').textContent = '';
+  for (const id of ['pw-current', 'pw-new', 'pw-confirm']) $(id).value = '';
+  const dlg = $('password-dialog');
+  if (!dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.setAttribute('open', '');
+  }
+  setTimeout(() => { try { $('pw-current').focus(); } catch (e) { /* ignore */ } }, 30);
+}
+
+function closePasswordDialog() {
+  const dlg = $('password-dialog');
+  if (typeof dlg.close === 'function' && dlg.open) dlg.close();
+  else dlg.removeAttribute('open');
+}
+
+async function submitPasswordChange(e) {
+  e.preventDefault();
+  const errBox = $('pw-error');
+  const showErr = (msg) => {
+    errBox.textContent = String(msg || '密码修改失败');
+    errBox.hidden = false;
+  };
+  errBox.hidden = true;
+
+  const currentPassword = $('pw-current').value;
+  const newPassword = $('pw-new').value;
+  const confirmPassword = $('pw-confirm').value;
+  if (newPassword !== confirmPassword) {
+    showErr('两次输入的新密码不一致');
+    return;
+  }
+  if (newPassword.length < 10) {
+    showErr('新密码长度至少为 10 位');
+    return;
+  }
+
+  const btn = $('pw-submit');
+  btn.disabled = true;
+  btn.textContent = '提交中…';
+  try {
+    await api('/api/auth/password', {
+      method: 'POST',
+      body: { current_password: currentPassword, new_password: newPassword }
+    });
+    state.pwForced = false;
+    closePasswordDialog();
+    for (const id of ['pw-current', 'pw-new', 'pw-confirm']) $(id).value = '';
+    toast('密码已更新', 'success');
+  } catch (err) {
+    if (err && err.status === 401) {
+      state.pwForced = false;
+      closePasswordDialog();
+      handleSessionExpired();
+    } else {
+      showErr((err && err.message) || '密码修改失败，请重试');
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '确认修改';
+  }
+}
+
+/* ---------- 在线更新 ---------- */
+
+function currentUpdateCmd() {
+  return state.updateCmdPlatform === 'windows' ? 'python update-fps.py --yes' : 'python3 update-fps.py --yes';
+}
+
+function syncUpdateCmdUI() {
+  $('up-cmd-text').textContent = currentUpdateCmd();
+  $('up-cmd-platform').textContent = state.updateCmdPlatform === 'windows' ? '切换为 Linux 命令' : '切换为 Windows 命令';
+}
+
+function applyUpdateBadge(data) {
+  const btn = $('update-btn');
+  const label = $('update-label');
+  if (data && !data.error && data.update_available === true) {
+    btn.classList.add('has-update');
+    label.textContent = '有更新';
+    const ahead = data.ahead_by != null ? '（领先 ' + Number(data.ahead_by) + ' 个提交）' : '';
+    btn.title = '发现新版本' + ahead + '，点击查看更新说明';
+  } else {
+    btn.classList.remove('has-update');
+    label.textContent = '更新';
+    btn.title = data && !data.error ? '当前已是最新，点击查看版本详情' : '检查版本更新';
+  }
+}
+
+function renderUpdateDialog(data) {
+  const d = data || {};
+  const ver = d.current_version || '—';
+  const sha = d.current_sha || '';
+  $('up-current').textContent = sha ? ver + '（构建 SHA: ' + String(sha) + '）' : String(ver);
+
+  const latestShort = d.latest_short_sha || d.latest_sha || '—';
+  const latestMsg = d.latest_message ? ' · ' + String(d.latest_message) : '';
+  $('up-latest').textContent = String(latestShort) + latestMsg;
+
+  let checkedText = '—';
+  if (d.checked_at_unix) {
+    try {
+      checkedText = new Date(Number(d.checked_at_unix) * 1000).toLocaleString('zh-CN', { hour12: false });
+    } catch (err) {
+      checkedText = '—';
+    }
+  }
+  checkedText += d.cached ? '（缓存结果）' : '（实时查询）';
+  $('up-checked-at').textContent = checkedText;
+
+  const badge = $('up-status-badge');
+  if (d.error) {
+    badge.className = 'up-badge up-badge-err';
+    badge.textContent = '检查异常';
+  } else if (d.update_available) {
+    badge.className = 'up-badge up-badge-new';
+    badge.textContent = '发现新版本' + (d.ahead_by != null ? '（领先 ' + Number(d.ahead_by) + ' 个提交）' : '');
+  } else {
+    badge.className = 'up-badge up-badge-ok';
+    badge.textContent = '已是最新';
+  }
+
+  const errBox = $('up-error');
+  if (d.error) {
+    errBox.textContent = String(d.error);
+    errBox.hidden = false;
+  } else {
+    errBox.textContent = '';
+    errBox.hidden = true;
+  }
+
+  const list = $('up-commits');
+  list.textContent = '';
+  const commits = (d.update_available && Array.isArray(d.recent_commits)) ? d.recent_commits : [];
+  $('up-commits-wrap').hidden = commits.length === 0;
+  for (const item of commits) {
+    const c = item || {};
+    const li = document.createElement('li');
+    const shaEl = document.createElement('span');
+    shaEl.className = 'up-commit-sha';
+    shaEl.textContent = c.sha ? String(c.sha) : '';
+    const msgEl = document.createElement('span');
+    msgEl.className = 'up-commit-msg';
+    msgEl.textContent = c.message ? String(c.message) : '';
+    li.appendChild(shaEl);
+    li.appendChild(msgEl);
+    list.appendChild(li);
+  }
+
+  const link = $('up-compare-link');
+  if (!d.error && typeof d.compare_url === 'string' && d.compare_url.startsWith('https://github.com/')) {
+    link.href = d.compare_url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.hidden = false;
+  } else {
+    link.hidden = true;
+    link.removeAttribute('href');
+  }
+}
+
+async function runUpdateCheck(force) {
+  const refreshBtn = $('update-refresh');
+  const refreshLabel = $('update-refresh-label');
+  refreshBtn.disabled = true;
+  refreshLabel.textContent = '检查中…';
+  try {
+    const data = await api('/api/update/check' + (force ? '?force=1' : ''));
+    renderUpdateDialog(data);
+    applyUpdateBadge(data);
+  } catch (err) {
+    if (!err || err.status !== 401) {
+      const badge = $('up-status-badge');
+      badge.className = 'up-badge up-badge-err';
+      badge.textContent = '检查异常';
+      const errBox = $('up-error');
+      errBox.textContent = '检查更新失败：' + ((err && err.message) || '网络错误');
+      errBox.hidden = false;
+    }
+  } finally {
+    refreshBtn.disabled = false;
+    refreshLabel.textContent = '立即重新检查';
+  }
+}
+
+function scheduleSilentUpdateCheck() {
+  if (state.updateTimerScheduled) return;
+  state.updateTimerScheduled = true;
+  setTimeout(async () => {
+    if (state.authLocked) return;
+    try {
+      const data = await api('/api/update/check');
+      if (data && !data.error) applyUpdateBadge(data);
+    } catch (err) {
+      /* 内网/离线环境下静默忽略更新检查失败 */
+    }
+  }, 3000);
+}
+
+function setupAuthAndUpdateUI() {
+  $('login-form').addEventListener('submit', submitLogin);
+  $('login-retry').addEventListener('click', () => {
+    $('login-error').hidden = true;
+    fetchAuthStatus();
+  });
+  $('login-pw-toggle').addEventListener('click', () => {
+    const input = $('login-password');
+    const nextType = input.type === 'password' ? 'text' : 'password';
+    input.type = nextType;
+    $('login-pw-toggle').setAttribute('aria-pressed', nextType === 'text' ? 'true' : 'false');
+    input.focus();
+  });
+
+  $('account-menu-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('account-menu');
+    const willOpen = menu.hidden;
+    menu.hidden = !willOpen;
+    $('account-menu-btn').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  });
+  document.addEventListener('click', (e) => {
+    const group = $('account-group');
+    if (group && !group.contains(e.target)) closeAccountMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeAccountMenu();
+  });
+
+  $('account-change-pw').addEventListener('click', () => {
+    closeAccountMenu();
+    openPasswordDialog(false);
+  });
+  $('account-logout').addEventListener('click', async () => {
+    closeAccountMenu();
+    try {
+      await api('/api/auth/logout', { method: 'POST' });
+    } catch (err) {
+      /* 即使会话已失效也回到登录页 */
+    }
+    location.reload();
+  });
+
+  const pwDialog = $('password-dialog');
+  $('pw-close').addEventListener('click', closePasswordDialog);
+  $('pw-cancel').addEventListener('click', closePasswordDialog);
+  pwDialog.addEventListener('cancel', (e) => {
+    if (state.pwForced) e.preventDefault();
+  });
+  pwDialog.addEventListener('close', () => {
+    state.pwForced = false;
+  });
+  $('password-form').addEventListener('submit', submitPasswordChange);
+
+  $('update-btn').addEventListener('click', () => {
+    const dlg = $('update-dialog');
+    if (!dlg.open) {
+      if (typeof dlg.showModal === 'function') dlg.showModal();
+      else dlg.setAttribute('open', '');
+    }
+    syncUpdateCmdUI();
+    runUpdateCheck(false);
+  });
+  $('update-close').addEventListener('click', () => {
+    const dlg = $('update-dialog');
+    if (typeof dlg.close === 'function' && dlg.open) dlg.close();
+    else dlg.removeAttribute('open');
+  });
+  $('update-refresh').addEventListener('click', () => { runUpdateCheck(true); });
+  $('update-copy-cmd').addEventListener('click', () => { copyText(currentUpdateCmd(), '更新命令'); });
+  $('up-cmd-platform').addEventListener('click', () => {
+    state.updateCmdPlatform = state.updateCmdPlatform === 'windows' ? 'linux' : 'windows';
+    syncUpdateCmdUI();
+  });
+}
+
+async function boot() {
+  setupTheme();
+  setupAuthAndUpdateUI();
+  await fetchAuthStatus();
+}
+
 setupSpeedPresets();
 setupRerunSplit();
-init();
+boot();

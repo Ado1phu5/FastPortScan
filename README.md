@@ -2,7 +2,7 @@
 
 基于 [RustScan](https://github.com/rustscan/rustscan) 2.4.1 深度改造的高性能端口扫描器与本地 Web 工作台（GPL-3.0-only）。
 
-保留 RustScan 极速扫描内核与 Nmap 脚本联动能力，新增**持久化扫描记录、任务队列、原地/新建复扫与 Diff 对比、真取消、并行 Nmap 脚本流水线、增量 SSE 实时推送**，以及零依赖、离线可用的单屏三栏 Web 界面。
+保留 RustScan 极速扫描内核与 Nmap 脚本联动能力，新增**持久化扫描记录、任务队列、原地/新建复扫与 Diff 对比、真取消、并行 Nmap 脚本流水线、增量 SSE 实时推送**，以及零依赖、离线可用的单屏三栏 Web 界面。内置可选登录认证（Argon2id + 会话 Cookie）、公网 HTTPS 反代模板与在线版本检查能力。
 
 > **仅用于授权安全测试。** 扫描端口必须事先获得目标所有者许可。本服务默认仅绑定本机回环地址 `127.0.0.1`，无内置身份认证，请勿直接暴露到公网。
 
@@ -109,7 +109,7 @@ Linux 默认 `nf_conntrack_tcp_timeout_syn_sent=120s`：高并发扫丢包型目
    - 做一次安全回环冒烟测试：调用 `POST http://127.0.0.1:6026/api/scans`，JSON body 为 `{"title":"部署自检","targets":"127.0.0.1","ports":"22,80,443,6026","batch_size":100,"timeout_ms":1000,"scripts":"none"}`；每 0.5s 查询 `GET /api/runs/{返回的id}` 直到 `status` 为 `finished`；确认完成后用 `DELETE /api/runs/{id}` 删除这条自检记录，保持我的记录列表干净。不要扫描任何公网 IP。
 
 4. 安全与数据红线（严格遵守）
-   - 端口只绑定 `127.0.0.1`（本服务无内置登录认证）。未经我明确同意，禁止把端口映射或 `--host` 改成 `0.0.0.0` 暴露给局域网/公网。
+   - 本地自用 Compose 只绑定 `127.0.0.1`（本机模式免密）。未经我明确同意，禁止把端口映射改成 `0.0.0.0` 暴露给局域网/公网；若我明确要求公网部署，必须改用仓库自带的 `docker-compose.public.yml`（强制 `FPS_AUTH=on` 强密码认证），并优先采用 `--profile https`（Caddy 自动 HTTPS，同时设 `FPS_BIND_IP=127.0.0.1`、`FPS_COOKIE_SECURE=1`）。
    - 数据持久化在 `./data/` 目录。禁止删除、清空或覆盖 `./data/`，禁止执行 `docker compose down -v` 或 `docker system prune -a`。
    - 不要将 `./data/`、`.env` 等本地文件提交进 git；保留 `LICENSE`（GPL-3.0）及上游 RustScan 归属信息。
 
@@ -136,6 +136,85 @@ docker compose up -d         # 镜像已存在时直接启动
 
 数据持久化在宿主机 `./data/` 目录（已加入 `.gitignore`）。
 
+## 登录认证与安全（公网可用）
+
+- **开箱两种模式**：
+  - 本机自用：直接 `docker compose up -d`（仓库 Compose 默认只绑宿主机 `127.0.0.1` 且 `FPS_AUTH=off`），打开即用、无登录打扰。
+  - 公网或局域网部署：用 `docker-compose.public.yml`（强制 `FPS_AUTH=on`），或在任意部署下手动设置 `FPS_AUTH=on` 与强密码 `FPS_PASSWORD`。
+- **认证实现**：
+  - 密码以 **Argon2id** 加盐哈希存储（`data/auth.json` 权限 0600），会话使用随机 Token + `HttpOnly` + `SameSite=Strict` Cookie（7 天滑动过期），同源 Cookie 与 SSE 实时日志流完全兼容。
+  - 保护范围覆盖**全部 `/api/*`**（含旧 `/api/scans`、SSE 流、代理测试与更新接口），未登录统一返回 `401`；静态页面放行，由前端自动跳转登录视图。
+  - **防爆破与防 DoS**：单 IP（取真实 Socket 对端 IP，不信伪造的 `X-Forwarded-For`）连续失败 5 次锁定 60 秒；Argon2 计算并发上限 2；全站 10 分钟失败超 30 次额外增加 1.5s 验证延时；跨站 `Origin` 与 `Host` 不符的写请求返回 403。
+- **初始密码与改密**：未设 `FPS_PASSWORD` 时首次启动自动生成随机强密码（写入 `data/initial_password.txt` 并打印到容器日志），登录后弹出不可跳过的强制改密框；新密码至少 10 位并内置弱口令黑名单。顶栏账号菜单可随时改密或退出登录。
+
+## 公网部署与 HTTPS（推荐 Caddy 自动证书）
+
+仓库根目录的 `docker-compose.public.yml` 是一份**完整独立**的公网编排（不会和本地 Compose 端口叠加），完整保留 conntrack 内核调优参数：
+
+```bash
+git clone https://github.com/Ado1phu5/FastPortScan.git
+cd FastPortScan
+
+# 1. 配置密码与域名
+cp .env.example .env
+# 编辑 .env：填写至少 10 位的 FPS_PASSWORD（留空会拒绝启动，防止带默认密码上线）
+```
+
+### 模式 A：直接公网端口 + 密码认证（内网穿透/临时使用）
+
+保持 `.env` 中 `FPS_BIND_IP=0.0.0.0`、`FPS_COOKIE_SECURE=0`，并在云安全组/防火墙放行 `6026`：
+
+```bash
+docker compose -f docker-compose.public.yml up -d --build
+# 若 BuildKit 不可用，改用免 BuildKit 构建（镜像同名 fastportscan:local）：
+# python3 build-image.py && docker compose -f docker-compose.public.yml up -d
+# 浏览器访问 http://<服务器公网IP>:6026
+```
+
+> 纯 HTTP 在公网上传输密码与 Cookie 为明文，仅建议在受信链路或临时场景使用；正式公网暴露强烈建议用模式 B。
+
+### 模式 B：域名 + HTTPS（Caddy 自动签发 Let's Encrypt，强烈推荐）
+
+1. 将域名 A 记录指向服务器公网 IP，安全组/防火墙放行 `80` 与 `443`（**无需**对公网放行 `6026`）。
+2. `.env` 中设置三项关键参数：
+   ```ini
+   FPS_PASSWORD=你的强密码
+   FPS_DOMAIN=scan.example.com
+   FPS_BIND_IP=127.0.0.1      # 后端端口只绑宿主机回环，杜绝绕过 Caddy 明文直连
+   FPS_COOKIE_SECURE=1        # Cookie 仅在 HTTPS 加密连接中发送
+   ```
+3. 启动（含 Caddy profile）：
+   ```bash
+   docker compose -f docker-compose.public.yml --profile https up -d --build
+   ```
+4. 访问 `https://scan.example.com`，证书申请与续期由 Caddy 全自动完成。Caddy 配置文件模板位于 `deploy/Caddyfile.example`。
+
+## 在线更新
+
+### 方式一：界面检查更新 + 宿主机一键安全更新脚本（推荐，安全无 docker.sock 挂载）
+
+- **界面检查**：顶栏点击「更新」（检测到新版本会自动变青色「有更新」角标），弹窗显示当前构建 SHA、远端最新提交、更新说明与检查状态。
+  - 后端缓存 10 分钟（防多人频繁刷新打爆 GitHub 未认证 API 60 次/小时限额），手动「立即重新检查」30 秒节流。
+  - 当 `api.github.com` 触发 403/429 限流或网络失败时，**自动降级到 GitHub Atom 提交源**（不占 API 额度）获取最新版本信息。
+  - 网络受限环境可配置 `FPS_UPDATE_PROXY`（本机容器可用 `http://host.docker.internal:7890` 走宿主代理；海外 VPS 通常直连即可）。
+- **执行更新**：出于安全考虑，容器内**不挂载宿主机 docker.sock**、不自我重建容器（避免容器逃逸风险与丢失 conntrack 参数），而是在宿主机运行仓库自带脚本 `update-fps.py`（纯 Python 标准库，支持 Windows 与 Linux）：
+
+```bash
+# 在 git clone 下来的仓库根目录执行（要求本地工作区干净，脚本绝不覆盖未提交修改）
+python update-fps.py --check              # 只检查不更新；退出码 0=已最新，10=有更新，2=工作区脏/环境异常
+python update-fps.py --yes                # 一键安全更新（跳过确认交互）
+python update-fps.py --yes --proxy http://127.0.0.1:7890   # 指定 git 拉取代理
+```
+
+脚本自动流程与安全保障：
+1. 校验 git 仓库与工作区干净（有未提交改动直接中止，保护本地修改）。
+2. `git pull --ff-only` 快进而非强制覆盖。
+3. 先把当前 Docker 镜像 tag 为 `fastportscan:rollback` 备份。
+4. 本地重新编译新镜像（绕开部分 Kiri/内网从 GHCR 拉镜像慢的问题）并 `docker compose up -d` 替换，完整保留 `./data` 数据卷与 Compose 内核参数。
+5. 自动轮询 HTTP 健康检查；若编译失败、启动失败或健康检查超时，**自动恢复备份镜像并用 `git reset` 回退代码到更新前 commit**（仅限第 1 步已确认干净的工作区，零用户数据风险）。
+
+> 如果服务器直接拉取 GHCR 镜像更快，也可等仓库 CI 推送镜像后自行替换镜像 tag；当前一键脚本优先保证离线代理可控与回滚可靠。
+
 ## 本地编译运行
 
 依赖：Rust stable、本机已安装 `nmap`（用于 Nmap 脚本）。
@@ -155,8 +234,13 @@ cargo run --release --locked -- -a 192.168.1.1 -p 22,80,443
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `RUSTSCAN_DATA_DIR` | `./data` | 扫描记录持久化目录 |
+| `RUSTSCAN_DATA_DIR` | `./data` | 扫描记录持久化目录（认证密码哈希存于 `auth.json`） |
 | `RUSTSCAN_MAX_CONCURRENT` | `1` | 同时进行的端口扫描任务上限 |
+| `FPS_AUTH` | `auto` | 认证开关：`auto` / `on`（强制开启）/ `off`（关闭）。`auto` 下进程监听回环地址免密、监听非回环强制开启。仓库标准 `docker-compose.yml` 已显式设 `off`（宿主机只映射回环端口） |
+| `FPS_PASSWORD` | 无（首次自动生成） | 固定访问密码。设置后网页端不可改密；未设置时首次启动自动生成随机初始密码并强制首登改密 |
+| `FPS_COOKIE_SECURE` | `0` | 设为 `1` 时 Cookie 带 `Secure` 属性，**仅在 HTTPS 访问时开启** |
+| `FPS_UPDATE_PROXY` | 无（直连） | 在线检查更新访问 GitHub 的 HTTP 代理（容器内访问宿主机代理可用 `http://host.docker.internal:7890`） |
+| `FPS_GITHUB_TOKEN` | 无 | 可选 GitHub Token，用于提升版本检查 REST API 限额（5000 次/小时），不回显不记日志 |
 
 ## HTTP API 摘要
 
@@ -172,6 +256,10 @@ cargo run --release --locked -- -a 192.168.1.1 -p 22,80,443
 | `POST` | `/api/runs/{id}/cancel` | 取消排队或运行中的任务 |
 | `POST` | `/api/runs/{id}/rerun` | 复扫，body `{"mode": "in_place" \| "new"}` |
 | `GET` | `/api/runs/{id}/previous` | 获取原地复扫的上一轮结果基线 |
+| `GET` | `/api/auth/status` | 查询认证是否启用、当前是否已登录、是否需强制改密（公开） |
+| `POST` | `/api/auth/login` / `logout` | 登录获取会话 Cookie / 注销登录（公开，登录有限流锁定） |
+| `POST` | `/api/auth/password` | 修改访问密码（需登录；由 `FPS_PASSWORD` 固定时返回 400 提示） |
+| `GET` | `/api/update/check` | 检查 GitHub 最新版本（需登录；`?force=1` 手动强制刷新，API 限流自动降级 Atom） |
 
 ## 测试与质量检查
 

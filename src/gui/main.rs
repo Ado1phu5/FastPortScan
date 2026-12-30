@@ -51,7 +51,14 @@ async fn main() {
         open_browser(&url);
     }
 
-    if let Err(error) = axum::serve(listener, rustscan::gui::server::app())
+    // Let the GUI auth manager know the real bind address so `FPS_AUTH=auto`
+    // forces authentication whenever we listen on non-loopback interfaces.
+    std::env::set_var("FPS_BIND_HOST", &args.host);
+
+    let service = rustscan::gui::server::app()
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+
+    if let Err(error) = axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())
         .await
     {

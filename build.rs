@@ -8,6 +8,8 @@ use std::process::Command;
 
 // Reads in a file with payloads based on port
 pub fn main() {
+    emit_version_env();
+
     let mut file_path = env::current_dir().expect("cant find curr dir");
     file_path.push("./nmap-payloads");
 
@@ -55,6 +57,51 @@ pub fn main() {
     let map = port_payload_map(pb_linenr, payb_linenr);
 
     generate_code(map);
+}
+
+/// Emits build-time version fingerprints so the GUI can compare itself with upstream.
+fn emit_version_env() {
+    for key in ["FPS_GIT_SHA", "FPS_BUILD_TIME", "FPS_VERSION"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    if PathBuf::from(".git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+    }
+
+    let git_sha = non_empty_env("FPS_GIT_SHA")
+        .or_else(|| git_output(&["rev-parse", "--short=12", "HEAD"]))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let build_time = non_empty_env("FPS_BUILD_TIME").unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_else(|_| "0".to_owned())
+    });
+    let version = non_empty_env("FPS_VERSION")
+        .or_else(|| git_output(&["describe", "--tags", "--always"]))
+        .unwrap_or_else(|| "dev".to_owned());
+
+    println!("cargo:rustc-env=FPS_GIT_SHA={git_sha}");
+    println!("cargo:rustc-env=FPS_BUILD_TIME={build_time}");
+    println!("cargo:rustc-env=FPS_VERSION={version}");
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn git_output(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()
+        .map(|text| text.trim().replace('\n', " "))
+        .filter(|text| !text.is_empty())
 }
 
 /// Generates a file called Generated.rs and calls cargo fmt from the command line

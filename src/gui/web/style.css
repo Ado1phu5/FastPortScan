@@ -1411,3 +1411,203 @@ input.invalid { border-color: var(--danger); box-shadow: 0 0 0 2px var(--danger-
   .kpi-sub { font-size: 10px; }
   .summary-text { max-width: 150px; }
 }
+
+/* ---------- 登录遮罩与账号安全 ---------- */
+body.login-mode .topbar,
+body.login-mode #workspace,
+body.login-mode .mobile-nav { display: none !important; }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+input[type="password"] {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.login-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background:
+    radial-gradient(ellipse 60% 50% at 50% 0%, var(--cyan-soft), transparent 70%),
+    radial-gradient(ellipse 45% 40% at 85% 100%, rgba(139, 92, 246, 0.08), transparent 70%),
+    var(--bg);
+  overflow-y: auto;
+}
+
+.login-card {
+  width: 360px;
+  max-width: 100%;
+  padding: 32px 28px 26px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  box-shadow: var(--shadow-pop);
+  text-align: center;
+  animation: slideUp 0.25s var(--ease);
+}
+
+.login-brand-icon {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 14px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--cyan-soft);
+  border: 1px solid color-mix(in srgb, var(--cyan) 28%, transparent);
+  color: var(--cyan);
+}
+.login-brand-icon .icon { width: 26px; height: 26px; }
+.login-title { font-size: 19px; font-weight: 700; letter-spacing: 0.3px; color: var(--text); }
+.login-subtitle { margin-top: 6px; font-size: 12.5px; color: var(--text-muted); }
+.login-form { margin-top: 22px; display: flex; flex-direction: column; gap: 12px; text-align: left; }
+
+.pw-input-wrap { position: relative; }
+.pw-input-wrap input[type="password"] { padding-right: 42px; min-height: 42px; font-size: 14px; }
+.pw-toggle {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.pw-toggle:hover { color: var(--text); background: var(--panel-2); }
+
+.login-error {
+  padding: 9px 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+  word-break: break-word;
+}
+
+.login-submit { width: 100%; justify-content: center; min-height: 40px; font-size: 14px; }
+.login-retry { align-self: center; }
+
+.password-modal { width: min(440px, calc(100vw - 32px)); }
+#password-form .field label { display: block; }
+#password-form input[type="password"] { margin-top: 6px; }
+.pw-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* ---------- 在线更新 ---------- */
+#update-btn { position: relative; }
+#update-btn.has-update {
+  color: var(--cyan);
+  border-color: color-mix(in srgb, var(--cyan) 55%, transparent);
+  background: var(--cyan-soft);
+}
+#update-btn.has-update::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cyan);
+  margin-left: 2px;
+}
+
+.update-modal { width: min(640px, calc(100vw - 32px)); }
+.up-card {
+  background: var(--panel-2);
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.up-row { display: flex; align-items: baseline; gap: 12px; font-size: 12.5px; }
+.up-label { width: 64px; flex-shrink: 0; color: var(--text-muted); }
+.up-value { color: var(--text); min-width: 0; word-break: break-all; }
+.up-latest-val { font-size: 12px; }
+.up-section-title { font-size: 13px; font-weight: 600; color: var(--text-dim); }
+
+.up-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.up-badge-ok { color: var(--ok); background: var(--ok-soft); }
+.up-badge-new { color: var(--cyan); background: var(--cyan-soft); }
+.up-badge-err { color: var(--warn); background: var(--warn-soft); }
+
+.up-commits-wrap { display: flex; flex-direction: column; gap: 8px; }
+.up-commits {
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--input-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.up-commits li { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; line-height: 1.5; }
+.up-commits .up-commit-sha { font-family: var(--font-mono); font-size: 11.5px; color: var(--cyan); flex-shrink: 0; }
+.up-commits .up-commit-msg { color: var(--text-dim); word-break: break-word; }
+
+.up-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12.5px; }
+.up-links a { color: var(--cyan); text-decoration: none; }
+.up-links a:hover { text-decoration: underline; }
+
+.up-host-card .hint { line-height: 1.65; }
+.up-host-card p.hint code { font-family: var(--font-mono); font-size: 12px; color: var(--text-dim); }
+.up-cmd-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.up-cmd-box {
+  flex: 1;
+  min-width: 220px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--cyan);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.up-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+
+@media (max-width: 640px) {
+  #update-btn { padding: 0 7px; }
+  #update-btn #update-label { display: none; }
+}

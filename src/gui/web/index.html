@@ -90,6 +90,9 @@
       <symbol id="i-check" viewBox="0 0 24 24">
         <path d="m5 12.5 4.5 4.5L19 7.5"/>
       </symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24">
+        <rect x="4.5" y="10.5" width="15" height="10.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5M12 14.5v2.5"/>
+      </symbol>
     </defs>
   </svg>
 
@@ -118,6 +121,22 @@
       <button type="button" class="btn btn-ghost btn-icon" id="cleanup-open" aria-label="清理扫描记录" title="清理扫描记录">
         <svg class="icon" aria-hidden="true"><use href="#i-broom"></use></svg>
       </button>
+      <button type="button" class="btn btn-ghost btn-sm" id="update-btn" title="检查版本更新">
+        <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg><span id="update-label">更新</span>
+      </button>
+      <div class="dropdown" id="account-group" hidden>
+        <button type="button" class="btn btn-ghost btn-icon" id="account-menu-btn" aria-label="账号安全" aria-haspopup="menu" aria-expanded="false" title="账号安全">
+          <svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg>
+        </button>
+        <div class="dropdown-menu" id="account-menu" role="menu" hidden>
+          <button type="button" class="menu-item" id="account-change-pw" role="menuitem">
+            <svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg>修改密码
+          </button>
+          <button type="button" class="menu-item" id="account-logout" role="menuitem">
+            <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>退出登录
+          </button>
+        </div>
+      </div>
       <button type="button" class="btn btn-ghost btn-icon" id="theme-toggle" aria-label="切换深浅色主题" title="切换深浅色主题">
         <svg class="icon" id="theme-icon" aria-hidden="true"><use href="#i-moon"></use></svg>
       </button>
@@ -749,6 +768,113 @@
           <strong>清空全部未星标记录</strong>
           <span>删除所有未星标历史记录（不可恢复）</span>
         </button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 登录遮罩 -->
+  <div class="login-overlay" id="login-overlay" role="dialog" aria-modal="true" aria-labelledby="login-title" hidden>
+    <div class="login-card">
+      <div class="login-brand-icon" aria-hidden="true">
+        <svg class="icon"><use href="#i-shield"></use></svg>
+      </div>
+      <h1 class="login-title" id="login-title">FPS · FastPortScan</h1>
+      <p class="login-subtitle" id="login-subtitle">安全工作台 · 请输入访问密码</p>
+      <form class="login-form" id="login-form" novalidate>
+        <label class="sr-only" for="login-password">访问密码</label>
+        <div class="pw-input-wrap">
+          <input type="password" id="login-password" placeholder="请输入访问密码" autocomplete="current-password" required>
+          <button type="button" class="pw-toggle" id="login-pw-toggle" aria-label="显示或隐藏密码" title="显示/隐藏密码">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.8"/></svg>
+          </button>
+        </div>
+        <div class="login-error" id="login-error" role="alert" hidden></div>
+        <button type="submit" class="btn btn-primary login-submit" id="login-submit">登录</button>
+        <button type="button" class="btn btn-ghost btn-sm login-retry" id="login-retry" hidden>重试连接</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 修改密码对话框 -->
+  <dialog class="modal password-modal" id="password-dialog" aria-labelledby="pw-title">
+    <div class="modal-head">
+      <div class="panel-title-wrap">
+        <svg class="icon accent" aria-hidden="true"><use href="#i-lock"></use></svg>
+        <h2 class="panel-title" id="pw-title">修改密码</h2>
+      </div>
+      <button type="button" class="icon-btn" id="pw-close" aria-label="关闭修改密码对话框">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </div>
+    <form class="modal-body" id="password-form" novalidate>
+      <div class="alert-banner warn-banner" id="pw-forced-banner" hidden>当前使用的是系统自动生成的初始密码，修改后才能继续使用</div>
+      <div class="field">
+        <label for="pw-current">当前密码</label>
+        <input type="password" id="pw-current" autocomplete="current-password" required>
+      </div>
+      <div class="field">
+        <label for="pw-new">新密码</label>
+        <input type="password" id="pw-new" autocomplete="new-password" required>
+        <p class="hint">至少 10 位，建议混合大小写字母与数字</p>
+      </div>
+      <div class="field">
+        <label for="pw-confirm">确认新密码</label>
+        <input type="password" id="pw-confirm" autocomplete="new-password" required>
+      </div>
+      <div class="login-error" id="pw-error" role="alert" hidden></div>
+      <div class="pw-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="pw-cancel">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="pw-submit">确认修改</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 版本与在线更新对话框 -->
+  <dialog class="modal update-modal" id="update-dialog" aria-labelledby="update-dialog-title">
+    <div class="modal-head">
+      <div class="panel-title-wrap">
+        <svg class="icon accent" aria-hidden="true"><use href="#i-download"></use></svg>
+        <h2 class="panel-title" id="update-dialog-title">版本与在线更新</h2>
+      </div>
+      <button type="button" class="icon-btn" id="update-close" aria-label="关闭更新对话框">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="up-card">
+        <div class="up-row"><span class="up-label">当前版本</span><span class="up-value mono" id="up-current">—</span></div>
+        <div class="up-row"><span class="up-label">远端最新</span><span class="up-value up-latest-val" id="up-latest">—</span></div>
+        <div class="up-row"><span class="up-label">检查时间</span><span class="up-value" id="up-checked-at">—</span></div>
+        <div class="up-row"><span class="up-label">状态</span><span class="up-badge up-badge-ok" id="up-status-badge">—</span></div>
+      </div>
+
+      <div class="alert-banner warn-banner" id="up-error" role="alert" hidden></div>
+
+      <div class="up-commits-wrap" id="up-commits-wrap" hidden>
+        <h3 class="up-section-title">近期更新内容</h3>
+        <ul class="up-commits" id="up-commits"></ul>
+      </div>
+
+      <div class="up-links">
+        <a id="up-compare-link" href="#" hidden>在 GitHub 查看完整对比</a>
+        <a id="up-repo-link" href="https://github.com/Ado1phu5/FastPortScan" target="_blank" rel="noopener noreferrer">在 GitHub 查看仓库</a>
+      </div>
+
+      <div class="up-card up-host-card">
+        <h3 class="up-section-title">宿主机安全更新</h3>
+        <p class="hint">为保证安全与兼容本机 conntrack 内核参数，FPS 不在容器内自动重建自己。请在部署目录的宿主机终端运行更新脚本：脚本会自动备份当前镜像、拉取代码、本地重新编译并在健康检查失败时自动回滚，<code>./data</code> 中的扫描记录不受影响。</p>
+        <div class="up-cmd-row">
+          <code class="up-cmd-box" id="up-cmd-text">python3 update-fps.py --yes</code>
+          <button type="button" class="btn btn-ghost btn-sm" id="up-cmd-platform" title="切换复制命令对应的操作系统平台">切换为 Windows 命令</button>
+        </div>
+        <div class="up-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="update-refresh">
+            <svg class="icon" aria-hidden="true"><use href="#i-rerun"></use></svg><span id="update-refresh-label">立即重新检查</span>
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" id="update-copy-cmd">
+            <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>复制更新命令
+          </button>
+        </div>
       </div>
     </div>
   </dialog>

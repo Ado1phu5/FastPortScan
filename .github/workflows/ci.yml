@@ -20,6 +20,8 @@ jobs:
           rustup component add clippy
       - name: Install nmap (script runner tests)
         run: sudo apt-get update && sudo apt-get install -y nmap
+      - name: Updater script self-test
+        run: python3 update-fps.py --self-test
       - name: Test (with GUI)
         run: cargo test --locked --features gui
       - name: Clippy (strict, GUI targets)

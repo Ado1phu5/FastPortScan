@@ -4,9 +4,11 @@
 //! orchestrates the library's scanner and script runner. It contains no scan
 //! logic of its own. It is compiled only when the `gui` feature is enabled.
 
+pub mod auth;
 pub mod runner;
 pub mod server;
 pub mod store;
+pub mod update;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;

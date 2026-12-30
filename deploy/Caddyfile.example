@@ -1,0 +1,25 @@
+# FastPortScan 公网 HTTPS 反向代理示例（挂载为容器内 /etc/caddy/Caddyfile）
+#
+# 使用方法：
+#   1. 在仓库根目录复制 .env.example 为 .env，并修改：
+#        FPS_DOMAIN=你的域名（如 scan.example.com）
+#        FPS_BIND_IP=127.0.0.1
+#        FPS_COOKIE_SECURE=1
+#      并确认域名 DNS A 记录已解析到本服务器公网 IP、安全组/防火墙放行 80 与 443。
+#   2. 启动命令：
+#        docker compose -f docker-compose.public.yml --profile https up -d --build
+#
+# 若 .env 中未设置 FPS_DOMAIN，默认回退到 localhost（仅本机自签测试）。
+
+{$FPS_DOMAIN:localhost} {
+	encode zstd gzip
+
+	reverse_proxy fps:6026
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+}

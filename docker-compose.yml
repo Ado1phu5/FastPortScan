@@ -31,6 +31,10 @@ services:
     environment:
       RUSTSCAN_DATA_DIR: /data
       RUSTSCAN_MAX_CONCURRENT: "1"
+      # Loopback-only port mapping on host; set FPS_AUTH=on if exposing publicly
+      FPS_AUTH: "${FPS_AUTH:-off}"
+      # Optional proxy for GitHub version checks (e.g. http://host.docker.internal:7890)
+      FPS_UPDATE_PROXY: "${FPS_UPDATE_PROXY:-}"
     volumes:
       - ./data:/data
     healthcheck:

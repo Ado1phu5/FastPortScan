@@ -14,6 +14,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
@@ -22,8 +23,8 @@ use serde_json::{json, Value};
 use tokio::time::MissedTickBehavior;
 
 use crate::gui::{
-    build_opts, build_udp_opts, command_line, lock, validate_title, RecordError, RunQuery,
-    ScanManager, ScanRequest, RunStats, RunSummary, Summary, DEFAULT_BATCH_SIZE,
+    auth, build_opts, build_udp_opts, command_line, lock, update, validate_title, RecordError,
+    RunQuery, ScanManager, ScanRequest, RunStats, RunSummary, Summary, DEFAULT_BATCH_SIZE,
     DEFAULT_SCRIPTS_PARALLEL, DEFAULT_TIMEOUT_MS, DEFAULT_TRIES,
 };
 use crate::scanner::{check_syn_scan, probe_proxy};
@@ -167,13 +168,14 @@ fn make_meta() -> Meta {
     }
 }
 
-fn router_with_manager(manager: Arc<ScanManager>) -> Router {
+fn router_with_manager(manager: Arc<ScanManager>, data_dir: PathBuf, bind_host: &str) -> Router {
     let state = AppState {
         manager,
         meta: Arc::new(make_meta()),
     };
+    let auth_mgr = auth::AuthManager::from_env(&data_dir, bind_host);
 
-    Router::new()
+    let main_router: Router = Router::new()
         .route("/", get(serve_index))
         .route("/style.css", get(serve_css))
         .route("/app.js", get(serve_js))
@@ -197,7 +199,17 @@ fn router_with_manager(manager: Arc<ScanManager>) -> Router {
         .route("/api/runs/{id}/rerun", post(run_rerun))
         .route("/api/runs/{id}/previous", get(run_previous))
         .fallback(fallback)
-        .with_state(state)
+        .with_state(state);
+
+    Router::new()
+        .merge(main_router)
+        .merge(auth_mgr.public_routes())
+        .merge(auth_mgr.protected_routes())
+        .merge(update::router())
+        .layer(middleware::from_fn_with_state(
+            auth_mgr,
+            auth::auth_middleware,
+        ))
 }
 
 /// Production app: data directory from `RUSTSCAN_DATA_DIR` (default `./data`).
@@ -209,12 +221,26 @@ pub fn app() -> Router {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(1);
-    router_with_manager(make_manager(dir, max_concurrent))
+    let bind_host = std::env::var("FPS_BIND_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    router_with_manager(make_manager(dir.clone(), max_concurrent), dir, &bind_host)
 }
 
 /// Test/embedding constructor with an explicit data directory.
 pub fn app_with_dir(data_dir: PathBuf, max_concurrent: usize) -> Router {
-    router_with_manager(make_manager(data_dir, max_concurrent))
+    router_with_manager(
+        make_manager(data_dir.clone(), max_concurrent),
+        data_dir,
+        "127.0.0.1",
+    )
+}
+
+/// Constructor with an explicit bind host for testing auth auto-detection.
+pub fn app_with_bind(data_dir: PathBuf, max_concurrent: usize, bind_host: &str) -> Router {
+    router_with_manager(
+        make_manager(data_dir.clone(), max_concurrent),
+        data_dir,
+        bind_host,
+    )
 }
 
 async fn meta_handler(State(state): State<AppState>) -> Json<Meta> {
@@ -628,4 +654,85 @@ fn text_response(content_type: &'static str, body: &'static str) -> Response {
         .headers_mut()
         .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn temp_auth_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("fps-srv-test-{}-{}-{}", name, std::process::id(), nanos))
+    }
+
+    async fn call(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        body: &str,
+        cookie: Option<&str>,
+    ) -> (StatusCode, String, Option<String>) {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(c) = cookie {
+            b = b.header("cookie", c);
+        }
+        let req = b.body(Body::from(body.to_owned())).expect("request");
+        let res = router.clone().oneshot(req).await.expect("response");
+        let status = res.status();
+        let set_cookie = res
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = to_bytes(res.into_body(), 65536).await.expect("bytes");
+        (status, String::from_utf8_lossy(&bytes).to_string(), set_cookie)
+    }
+
+    #[tokio::test]
+    async fn loopback_bind_leaves_auth_disabled() {
+        let dir = temp_auth_dir("loopback");
+        let app = app_with_bind(dir.clone(), 1, "127.0.0.1");
+        let (st, body, _) = call(&app, "GET", "/api/runs", "", None).await;
+        assert_eq!(st, StatusCode::OK, "{}", body);
+        let (st, body, _) = call(&app, "GET", "/api/auth/status", "", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains("\"auth_enabled\":false"), "{}", body);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_enforces_auth_on_all_api_routes() {
+        let dir = temp_auth_dir("public");
+        let app = app_with_bind(dir.clone(), 1, "0.0.0.0");
+        let (st, body, _) = call(&app, "GET", "/api/runs", "", None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{}", body);
+        let (st, _, _) = call(&app, "GET", "/api/update/check", "", None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _, _) = call(&app, "GET", "/", "", None).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let init_pw = std::fs::read_to_string(dir.join("initial_password.txt"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let login_body = serde_json::json!({"password": init_pw}).to_string();
+        let (st, body, cookie) = call(&app, "POST", "/api/auth/login", &login_body, None).await;
+        assert_eq!(st, StatusCode::OK, "{}", body);
+        let cookie = cookie.expect("session cookie");
+        let pair = cookie.split(';').next().unwrap().to_owned();
+        assert!(body.contains("\"must_change_password\":true"), "{}", body);
+
+        let (st, _, _) = call(&app, "GET", "/api/runs", "", Some(&pair)).await;
+        assert_eq!(st, StatusCode::OK);
+        std::fs::remove_dir_all(dir).ok();
+    }
 }
