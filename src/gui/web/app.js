@@ -61,6 +61,9 @@ const state = {
   activeResultTab: 'results',
   diffCandidatesLoaded: false,
   diffData: null,
+  diffCache: new Map(),
+  diffSeq: 0,
+  loadingClosed: false,
   polling: false
 };
 
@@ -424,44 +427,22 @@ function applyProxyState() {
 
 function syncSubPanels() {
   $('udp-ports-wrap').hidden = !bool('udp');
-  $('scripts-config-wrap').hidden = text('scripts') !== 'custom';
+  const scriptsMode = text('scripts') || 'none';
+  $('scripts-config-wrap').hidden = scriptsMode !== 'custom';
+  $('scripts-fields').hidden = scriptsMode === 'none';
+  $('scripts-off-hint').hidden = scriptsMode !== 'none';
+  $('custom-speed-fields').hidden = !bool('custom-speed');
+  updateFormSummaries();
 }
 
-function resetForm() {
-  const defaults = (state.meta && state.meta.defaults) || {};
-  $('targets').value = '';
-  $('ports').value = '';
-  $('exclude-ports').value = '';
-  $('udp').checked = false;
-  $('udp-ports').value = '';
-  $('batch-size').value = defaults.batch_size != null ? defaults.batch_size : 4500;
-  $('timeout-ms').value = defaults.timeout_ms != null ? defaults.timeout_ms : 1500;
-  $('tries').value = defaults.tries != null ? defaults.tries : 1;
-  $('interval-ms').value = '0';
-  $('adaptive').checked = false;
-  $('closed').checked = false;
-  setRadio('scan_order', defaults.scan_order || 'serial');
-  setRadio('scan_type', defaults.scan_type || 'connect');
-  $('scripts').value = defaults.scripts || 'none';
-  $('scripts-config').value = '';
-  $('nse').value = '';
-  $('scripts-parallel').value = defaults.scripts_parallel != null ? defaults.scripts_parallel : 4;
-  $('scripts-timeout').value = defaults.scripts_timeout != null ? defaults.scripts_timeout : 0;
-  $('nse-args').value = '';
-  $('ulimit').value = '';
-  $('stop-after').value = '';
-  $('host-group').value = '';
-  $('resolver').value = '';
-  $('exclude-addresses').value = '';
-  $('proxy').value = '';
-  $('nse-path').value = '';
-  $('proxy-test-result').textContent = '';
-  $('proxy-test-result').className = 'proxy-result';
-  $('target-file').value = '';
-  applyProxyState();
+function revealFormControl(el) {
+  if (!el) return;
+  const group = el.closest('details.form-group');
+  if (group) group.open = true;
+  if (el.closest('#custom-speed-fields')) $('custom-speed').checked = true;
   syncSubPanels();
-  state.titleManual = false;
-  syncAutoTitle();
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el.focus({ preventScroll: true });
 }
 
 function fillFormFromDetail(detail) {
@@ -498,6 +479,11 @@ function fillFormFromDetail(detail) {
   setVal('nse-path', params.nse_path);
 
   applyProxyState();
+  $('custom-speed').checked = !!params.udp || !!params.exclude_ports || !!params.adaptive || !!params.closed
+    || intDefault('interval-ms', 0) !== 0 || intDefault('tries', 1) !== 1 || !matchPresetKey();
+  $('group-speed').open = $('custom-speed').checked;
+  $('group-scripts').open = scriptsVal !== 'none';
+  $('group-adv').open = !!params.proxy;
   syncSubPanels();
 
   const title = params.title || detail.title || computeDefaultTitle();
@@ -592,13 +578,13 @@ async function startScan() {
   if (request.udp && !request.udp_ports) {
     toast('开启 UDP 扫描时必须填写 UDP 端口列表。', 'error');
     if (window.innerWidth < 900) setMobileTab('scan');
-    $('udp-ports').focus();
+    revealFormControl($('udp-ports'));
     return;
   }
   if (request.proxy && !/^socks5:\/\//i.test(request.proxy)) {
     toast('代理地址必须以 socks5:// 开头。', 'error');
     if (window.innerWidth < 900) setMobileTab('scan');
-    $('proxy').focus();
+    revealFormControl($('proxy'));
     return;
   }
 
@@ -640,14 +626,6 @@ function setupForm() {
     if (text('task-title').trim()) clearTitleError();
   });
 
-  $('fill-default-title').addEventListener('click', () => {
-    $('task-title').value = computeDefaultTitle();
-    state.titleManual = false;
-    updateTitleBadge();
-    clearTitleError();
-    $('task-title').focus();
-  });
-
   $('targets').addEventListener('input', syncAutoTitle);
   $('ports').addEventListener('input', syncAutoTitle);
 
@@ -666,7 +644,8 @@ function setupForm() {
     syncSubPanels();
   });
   $('scripts').addEventListener('change', syncSubPanels);
-  $('proxy').addEventListener('input', applyProxyState);
+  $('custom-speed').addEventListener('change', syncSubPanels);
+  $('proxy').addEventListener('input', () => { applyProxyState(); updateFormSummaries(); });
   $('test-proxy').addEventListener('click', testProxy);
 
   $('choose-target-file').addEventListener('click', () => $('target-file').click());
@@ -692,7 +671,15 @@ function setupForm() {
     e.preventDefault();
     startScan();
   });
-  $('reset-button').addEventListener('click', resetForm);
+  $('scan-form').addEventListener('input', updateFormSummaries);
+  $('scan-form').addEventListener('change', updateFormSummaries);
+  document.querySelectorAll('input[name="scan_type"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      if (r.checked && r.value === 'syn' && state.meta && !state.meta.syn_available) {
+        toast('当前环境不支持 SYN 半开扫描（需 root / CAP_NET_RAW），实际将回退为 Connect。', 'warning');
+      }
+    });
+  });
 
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -726,13 +713,12 @@ async function loadMeta() {
   try {
     const meta = await api('/api/meta');
     state.meta = meta;
-    const ver = String(meta.version || '');
-    $('version-badge').textContent = ver.startsWith('v') ? ver : 'v' + (ver || '?');
     const synOk = !!meta.syn_available;
     const badge = $('syn-badge');
     badge.className = 'syn-badge ' + (synOk ? 'ok' : 'no');
-    badge.textContent = synOk ? 'SYN 可用' : 'SYN 不可用';
-    badge.title = synOk ? '当前环境支持 TCP SYN 半开扫描' : '缺少 root / CAP_NET_RAW 权限，SYN 不可用，建议使用 TCP Connect';
+    badge.hidden = synOk;
+    badge.textContent = 'SYN 不可用';
+    badge.title = '当前环境缺少 root / CAP_NET_RAW 权限，SYN 不可用，建议使用 TCP Connect';
     $('syn-hint').hidden = synOk;
 
     const d = meta.defaults || {};
@@ -749,10 +735,13 @@ async function loadMeta() {
 
     $('conn-pill').classList.add('online');
     $('conn-pill').classList.remove('error');
+    $('conn-pill').hidden = true;
     $('conn-text').textContent = '在线';
   } catch (err) {
+    $('conn-pill').classList.remove('online');
     $('conn-pill').classList.add('error');
-    $('conn-text').textContent = '离线';
+    $('conn-pill').hidden = false;
+    $('conn-text').textContent = '连接断开';
     toast('无法连接后端服务：' + err.message, 'error');
   }
 }
@@ -761,6 +750,8 @@ async function fetchStats() {
   try {
     const stats = await api('/api/runs/stats');
     state.stats = stats;
+    $('conn-pill').classList.remove('error');
+    $('conn-pill').hidden = true;
     $('queue-running').textContent = stats.running || 0;
     $('queue-queued').textContent = stats.queued || 0;
     const activeCount = (stats.running || 0) + (stats.queued || 0);
@@ -769,7 +760,11 @@ async function fetchStats() {
     badge.hidden = activeCount === 0;
     renderCleanupStats();
   } catch (err) {
-    // 静默失败，避免轮询刷错误提示
+    // 静默重试，但在顶栏显示连接断开警示
+    $('conn-pill').classList.remove('online');
+    $('conn-pill').classList.add('error');
+    $('conn-pill').hidden = false;
+    $('conn-text').textContent = '连接断开';
   }
 }
 
@@ -1328,8 +1323,11 @@ function applyDetailSnapshot(detail, opts) {
   if (!opts || !opts.preserveTab) {
     state.diffData = null;
     state.diffCandidatesLoaded = false;
+    state.diffSeq++;
+    $('diff-target-select').value = '';
     $('diff-result').hidden = true;
     $('diff-empty').hidden = false;
+    $('diff-auto-note').textContent = '选择对比记录后自动计算差集';
   }
 }
 
@@ -1408,16 +1406,13 @@ function renderDetailHeader() {
   $('detail-cancel').hidden = !active;
   $('detail-delete').disabled = false;
   updateRerunControls();
-  $('load-closed').hidden = !(d.params && d.params.closed && !state.includeClosed);
 }
 
 function renderKpisAndProgress() {
   const d = state.detail;
   if (!d) return;
   const phase = PHASE_TEXT[d.phase] || d.phase || '—';
-  $('kpi-status').textContent = STATUS_TEXT[d.status] || d.status || '—';
-  $('kpi-status').style.color = kpiStatusColor(d.status);
-  $('kpi-phase-sub').textContent = '阶段：' + phase;
+  $('phase-card').hidden = !(d.status === 'running' || d.status === 'queued');
 
   const hostsTotal = d.hosts_total != null ? d.hosts_total : state.hostsMap.size;
   $('kpi-hosts').textContent = hostsTotal;
@@ -1468,16 +1463,6 @@ function renderKpisAndProgress() {
       list.appendChild(li);
     }
     warnBanner.appendChild(list);
-  }
-}
-
-function kpiStatusColor(status) {
-  switch (status) {
-    case 'running': return 'var(--cyan)';
-    case 'queued': return 'var(--warn)';
-    case 'finished': return 'var(--ok)';
-    case 'failed': return 'var(--danger)';
-    default: return 'var(--gray)';
   }
 }
 
@@ -1731,23 +1716,21 @@ function renderCommand(command) {
 }
 
 async function loadClosedPorts() {
-  if (!state.detail || state.selectedId !== state.detail.id) return;
+  if (!state.detail || state.selectedId !== state.detail.id || state.loadingClosed) return;
   const id = state.detail.id;
-  $('load-closed').disabled = true;
+  state.loadingClosed = true;
   try {
     const detail = await api('/api/runs/' + encodeURIComponent(id) + '?include_closed=true');
     if (state.selectedId !== id) return;
-    // 保留 SSE 累积的最新开放端口状态之外，直接采用完整快照并续订流
     applyDetailSnapshot(detail, { preserveTab: true });
     state.includeClosed = true;
     renderDetailHeader();
     renderHosts(true);
     if (detail.status === 'queued' || detail.status === 'running') openStream(id);
-    toast('已加载关闭端口数据。', 'success');
   } catch (err) {
     toast('加载关闭端口失败：' + err.message, 'error');
   } finally {
-    $('load-closed').disabled = false;
+    state.loadingClosed = false;
   }
 }
 
@@ -1912,6 +1895,7 @@ function setupRerunSplit() {
   updateRerunControls();
   $('rerun-caret').addEventListener('click', (e) => {
     e.stopPropagation();
+    closeExportMenu();
     const menu = $('rerun-menu');
     const nextHidden = !menu.hidden;
     menu.hidden = nextHidden;
@@ -2004,7 +1988,8 @@ function switchResultTab(tab) {
   });
   if (tab === 'diff') {
     updateDiffBaseLabel();
-    if (!state.diffCandidatesLoaded) loadDiffCandidates();
+    const ready = state.diffCandidatesLoaded ? Promise.resolve(true) : loadDiffCandidates();
+    ready.then((ok) => { if (ok) autoRunDiffIfReady(); });
   }
 }
 
@@ -2043,8 +2028,10 @@ async function loadDiffCandidates() {
     }
     if (Array.from(select.options).some((o) => o.value === prev)) select.value = prev;
     state.diffCandidatesLoaded = true;
+    return true;
   } catch (err) {
     toast('加载对比候选记录失败：' + err.message, 'error');
+    return false;
   }
 }
 
@@ -2064,22 +2051,56 @@ function sortDiffEntries(list) {
   return list.slice().sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }) || a.port - b.port || a.protocol.localeCompare(b.protocol));
 }
 
+function autoRunDiffIfReady() {
+  if (!state.detail || state.activeResultTab !== 'diff') return;
+  const select = $('diff-target-select');
+  if (select.value) {
+    runDiff();
+  } else if (state.detail.has_previous) {
+    select.value = '__prev__';
+    runDiff();
+  }
+}
+
+function onDiffTargetChange() {
+  const v = $('diff-target-select').value;
+  if (!v) {
+    state.diffSeq++;
+    state.diffData = null;
+    $('diff-result').hidden = true;
+    $('diff-empty').hidden = false;
+    $('diff-auto-note').textContent = '选择对比记录后自动计算差集';
+    return;
+  }
+  runDiff();
+}
+
 async function runDiff() {
   if (!state.detail) return;
   const baseId = state.detail.id;
   const compareId = $('diff-target-select').value;
+  const seq = ++state.diffSeq;
+  const note = $('diff-auto-note');
   if (!compareId) {
-    toast('请选择要对比的历史记录。', 'warning');
-    $('diff-target-select').focus();
+    note.textContent = '请先选择要对比的历史记录';
     return;
   }
   if (compareId === baseId && compareId !== '__prev__') {
     toast('对比记录不能与当前基准记录相同。', 'warning');
+    note.textContent = '对比记录不能与基准记录相同';
     return;
   }
 
-  const btn = $('diff-run');
-  btn.disabled = true;
+  const cacheKey = baseId + '|' + (state.detail.finished_at || state.detail.status) + '|' + compareId;
+  const cached = state.diffCache.get(cacheKey);
+  if (cached) {
+    state.diffData = cached;
+    renderDiffResult();
+    note.textContent = '已自动对比（本地缓存）';
+    return;
+  }
+
+  note.textContent = '正在计算差异…';
   try {
     const compareReq = compareId === '__prev__'
       ? api('/api/runs/' + encodeURIComponent(baseId) + '/previous').then((prev) => {
@@ -2096,7 +2117,7 @@ async function runDiff() {
       api('/api/runs/' + encodeURIComponent(baseId) + '?include_closed=false'),
       compareReq
     ]);
-    if (state.selectedId !== baseId) return;
+    if (state.selectedId !== baseId || seq !== state.diffSeq) return;
 
     const baseMap = extractOpenMap(baseDetail);
     const compareMap = extractOpenMap(compareDetail);
@@ -2112,7 +2133,7 @@ async function runDiff() {
       if (!baseMap.has(key)) removed.push(item);
     }
 
-    state.diffData = {
+    const result = {
       baseTitle: baseDetail.title,
       compareTitle: compareDetail.title,
       baseId,
@@ -2121,11 +2142,15 @@ async function runDiff() {
       removed: sortDiffEntries(removed),
       unchanged
     };
+    if (state.diffCache.size >= 30) state.diffCache.delete(state.diffCache.keys().next().value);
+    state.diffCache.set(cacheKey, result);
+    state.diffData = result;
     renderDiffResult();
+    note.textContent = '已自动对比 · 切换记录将重新计算';
   } catch (err) {
+    if (seq !== state.diffSeq) return;
+    note.textContent = '对比未完成，可重新选择记录重试';
     toast('对比失败：' + err.message, 'error');
-  } finally {
-    btn.disabled = false;
   }
 }
 
@@ -2193,6 +2218,54 @@ function exportDiffText() {
   downloadBlob(new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' }), 'fps-diff-' + shortId(data.baseId) + '-vs-' + shortId(data.compareId) + '.txt');
 }
 
+function closeExportMenu() {
+  const menu = $('export-menu');
+  if (menu) menu.hidden = true;
+  const btn = $('export-caret');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function closeCommandDialog() {
+  const dlg = $('command-dialog');
+  if (!dlg) return;
+  if (typeof dlg.close === 'function' && dlg.open) dlg.close();
+  else dlg.removeAttribute('open');
+}
+
+function setupActionMenusAndCommandDialog() {
+  $('export-caret').addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeRerunMenu();
+    const menu = $('export-menu');
+    const willOpen = menu.hidden;
+    menu.hidden = !willOpen;
+    $('export-caret').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  });
+  document.addEventListener('click', (e) => {
+    const group = $('export-group');
+    if (group && !group.contains(e.target)) closeExportMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeExportMenu();
+  });
+
+  $('command-open').addEventListener('click', () => {
+    const dlg = $('command-dialog');
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.setAttribute('open', '');
+  });
+  $('command-close').addEventListener('click', closeCommandDialog);
+  const dlg = $('command-dialog');
+  dlg.addEventListener('click', (e) => {
+    if (e.target === dlg) {
+      const rect = dlg.getBoundingClientRect();
+      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+        closeCommandDialog();
+      }
+    }
+  });
+}
+
 function setupDetailPanel() {
   setupInlineTitleEdit();
 
@@ -2204,9 +2277,10 @@ function setupDetailPanel() {
   $('detail-load-params').addEventListener('click', () => {
     if (state.detail) fillFormFromDetail(state.detail);
   });
-  $('detail-export-json').addEventListener('click', exportCurrentJSON);
-  $('detail-export-csv').addEventListener('click', exportCurrentCSV);
-  $('detail-copy-targets').addEventListener('click', copyOpenTargets);
+  $('detail-export-json').addEventListener('click', () => { closeExportMenu(); exportCurrentJSON(); });
+  $('detail-export-csv').addEventListener('click', () => { closeExportMenu(); exportCurrentCSV(); });
+  $('detail-copy-targets').addEventListener('click', () => { closeExportMenu(); copyOpenTargets(); });
+  setupActionMenusAndCommandDialog();
   $('detail-delete').addEventListener('click', () => {
     if (state.selectedId) deleteRunById(state.selectedId);
   });
@@ -2216,8 +2290,12 @@ function setupDetailPanel() {
   });
 
   $('host-search').addEventListener('input', () => renderHosts());
-  $('filter-open').addEventListener('change', () => renderHosts());
-  $('load-closed').addEventListener('click', loadClosedPorts);
+  $('filter-open').addEventListener('change', () => {
+    renderHosts();
+    if (!bool('filter-open') && state.detail && state.detail.params && state.detail.params.closed && !state.includeClosed) {
+      loadClosedPorts();
+    }
+  });
 
   $('clear-log').addEventListener('click', () => {
     state.logs = [];
@@ -2227,8 +2305,7 @@ function setupDetailPanel() {
   });
   $('copy-command').addEventListener('click', () => copyText($('command-text').textContent, '命令行'));
 
-  $('diff-refresh').addEventListener('click', loadDiffCandidates);
-  $('diff-run').addEventListener('click', runDiff);
+  $('diff-target-select').addEventListener('change', onDiffTargetChange);
   $('diff-export').addEventListener('click', exportDiffText);
 }
 
@@ -2363,6 +2440,74 @@ const SPEED_PRESETS = {
   }
 };
 
+const PRESET_LABELS = { standard: '标准稳妥', fast: '公网提速', lan: '内网高速', relaxed: '高延迟宽松' };
+
+function matchPresetKey() {
+  const b = intDefault('batch-size', -1);
+  const t = intDefault('timeout-ms', -1);
+  const tries = intDefault('tries', 1);
+  for (const key of Object.keys(SPEED_PRESETS)) {
+    const p = SPEED_PRESETS[key];
+    if (p.batch_size === b && p.timeout_ms === t && (p.tries || 1) === tries) return key;
+  }
+  return '';
+}
+
+function setSummaryTag(tagEl, mods) {
+  if (!tagEl) return;
+  tagEl.hidden = mods.length === 0;
+  tagEl.textContent = mods.length ? mods.length + ' 项' : '';
+  tagEl.title = mods.length ? '已调整的参数：' + mods.join('、') : '';
+}
+
+function updateFormSummaries() {
+  const presetKey = matchPresetKey();
+  const d = (state.meta && state.meta.defaults) || {};
+  const speedMods = [];
+  const speedText = $('summary-speed-text');
+  if (presetKey) {
+    if (speedText) speedText.textContent = PRESET_LABELS[presetKey] || presetKey;
+  } else {
+    if (speedText) speedText.textContent = '自定义 ' + text('batch-size') + '/' + text('timeout-ms');
+    speedMods.push('批量/超时/重试');
+  }
+  if (intDefault('interval-ms', 0) !== 0) speedMods.push('端口间隔');
+  if (bool('adaptive')) speedMods.push('自适应计时');
+  if (bool('closed')) speedMods.push('采集关闭端口');
+  if (text('exclude-ports').trim()) speedMods.push('排除端口');
+  if (bool('udp')) speedMods.push('UDP 阶段');
+  const defaultOrder = d.scan_order || 'serial';
+  if (radioValue('scan_order', defaultOrder) !== defaultOrder) speedMods.push('扫描顺序');
+  setSummaryTag($('mod-speed'), speedMods);
+
+  const sm = text('scripts') || 'none';
+  const scriptMods = [];
+  const scriptsText = $('summary-scripts-text');
+  if (sm === 'none') {
+    if (scriptsText) scriptsText.textContent = '不运行脚本';
+  } else {
+    if (scriptsText) scriptsText.textContent = sm === 'custom' ? '自定义脚本' : 'default 脚本';
+    if (sm === 'custom' && text('scripts-config').trim()) scriptMods.push('脚本配置路径');
+    if (text('nse').trim()) scriptMods.push('NSE 筛选');
+    if (text('nse-path').trim()) scriptMods.push('NSE 目录');
+    if (intDefault('scripts-parallel', 4) !== (d.scripts_parallel || 4)) scriptMods.push('脚本并行数');
+    if (intDefault('scripts-timeout', 0) !== (d.scripts_timeout || 0)) scriptMods.push('脚本超时');
+    if (text('nse-args').trim()) scriptMods.push('NSE 参数');
+  }
+  setSummaryTag($('mod-scripts'), scriptMods);
+
+  const advMods = [];
+  if (text('proxy').trim()) advMods.push('SOCKS5 代理');
+  if (text('ulimit').trim()) advMods.push('ulimit');
+  if (text('stop-after').trim()) advMods.push('停止阈值');
+  if (text('host-group').trim()) advMods.push('主机分组');
+  if (text('resolver').trim()) advMods.push('DNS 解析器');
+  if (text('exclude-addresses').trim()) advMods.push('排除地址');
+  const advText = $('summary-adv-text');
+  if (advText) advText.textContent = text('proxy').trim() ? '已配置代理' : '默认未配置';
+  setSummaryTag($('mod-adv'), advMods);
+}
+
 function setupSpeedPresets() {
   const buttons = Array.from(document.querySelectorAll('.speed-preset-btn'));
   if (!buttons.length) return;
@@ -2392,6 +2537,7 @@ function setupSpeedPresets() {
       }
       const hintEl = $('speed-preset-hint');
       if (hintEl) hintEl.textContent = preset.hint;
+      updateFormSummaries();
     });
   });
   for (const id of ['batch-size', 'timeout-ms']) {
@@ -2403,6 +2549,7 @@ function setupSpeedPresets() {
       const matched = Object.values(SPEED_PRESETS).some((p) => p.batch_size === bMatch && p.timeout_ms === tMatch);
       if (!matched) clearActive();
       void b;
+      updateFormSummaries();
     });
   }
 }
